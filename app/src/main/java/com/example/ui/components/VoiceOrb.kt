@@ -1,6 +1,5 @@
 package com.example.ui.components
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -40,24 +39,20 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.ui.theme.ChampagneBright
-import com.example.ui.theme.ChampagneDim
-import com.example.ui.theme.ChampagneGold
-import com.example.ui.theme.ListenCyan
-import com.example.ui.theme.ObsidianBase
-import com.example.ui.theme.ObsidianCard
-import com.example.ui.theme.ReconnectAmber
-import com.example.ui.theme.SpeakAmber
-import com.example.ui.theme.StatusCoral
-import com.example.ui.theme.ThinkViolet
-import com.example.voiceengine.VoiceCallState
+import com.example.core.voice_engine.VoiceCallState
+import com.example.ui.theme.CallRed
+import com.example.ui.theme.ElectricBlue
+import com.example.ui.theme.NavyBackground
+import com.example.ui.theme.NeonCyan
+import com.example.ui.theme.SlateSurface
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Signature central reactive Voice Orb built with Compose Canvas.
- * Distinct organic motion and palette per state, driven directly by real audio RMS levels.
+ * Reactive Cyan-to-Blue Glowing Voice Orb matching the Deep Navy VESPER aesthetic.
+ * Zero gold — strictly Neon Cyan (#32DFF5) to Electric Blue (#007BFF).
  */
 @Composable
 fun VoiceOrb(
@@ -69,47 +64,23 @@ fun VoiceOrb(
     onTap: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val primaryAccent by animateColorAsState(
-        targetValue = when (callState) {
-            VoiceCallState.Idle -> ChampagneGold
-            VoiceCallState.Connecting -> ChampagneBright
-            VoiceCallState.Listening -> if (isMuted) ChampagneDim else ListenCyan
-            VoiceCallState.Thinking -> ThinkViolet
-            VoiceCallState.Speaking -> SpeakAmber
-            is VoiceCallState.Reconnecting -> ReconnectAmber
-            is VoiceCallState.Error -> StatusCoral
-        },
-        animationSpec = tween(durationMillis = 420),
-        label = "orb_primary_accent"
-    )
+    val isError = callState is VoiceCallState.Error
+    val primaryColor = if (isError) CallRed else NeonCyan
+    val secondaryColor = if (isError) Color(0xFF8C2A35) else ElectricBlue
 
-    val secondaryAccent by animateColorAsState(
-        targetValue = when (callState) {
-            VoiceCallState.Idle -> ChampagneDim
-            VoiceCallState.Connecting -> ThinkViolet
-            VoiceCallState.Listening -> if (isMuted) Color(0xFF434854) else Color(0xFF2F84A8)
-            VoiceCallState.Thinking -> ChampagneGold
-            VoiceCallState.Speaking -> ChampagneBright
-            is VoiceCallState.Reconnecting -> ChampagneDim
-            is VoiceCallState.Error -> Color(0xFF8A3931)
-        },
-        animationSpec = tween(durationMillis = 420),
-        label = "orb_secondary_accent"
-    )
-
-    val liveLevel = when (callState) {
+    val rawLevel = when (callState) {
         VoiceCallState.Listening -> if (isMuted) 0.02f else inputAmplitude.coerceIn(0f, 1f)
         VoiceCallState.Speaking -> outputAmplitude.coerceIn(0f, 1f)
         else -> 0f
     }
 
     val smoothLevel by animateFloatAsState(
-        targetValue = liveLevel,
+        targetValue = rawLevel,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioLowBouncy,
             stiffness = Spring.StiffnessMediumLow
         ),
-        label = "orb_smooth_level"
+        label = "orb_level"
     )
 
     var bargeInRing by remember { mutableFloatStateOf(0f) }
@@ -121,16 +92,16 @@ fun VoiceOrb(
     }
     val animatedBargeIn by animateFloatAsState(
         targetValue = bargeInRing,
-        animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing),
-        label = "barge_in_ripple"
+        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+        label = "barge_in_ring"
     )
 
-    val infiniteTransition = rememberInfiniteTransition(label = "orb_motion")
+    val infiniteTransition = rememberInfiniteTransition(label = "orb_anim")
     val phase by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = (2 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 5200, easing = LinearEasing),
+            animation = tween(durationMillis = 4800, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "orb_phase"
@@ -139,7 +110,7 @@ fun VoiceOrb(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2800, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 2600, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "orb_breath"
@@ -148,20 +119,20 @@ fun VoiceOrb(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4200, easing = LinearEasing),
+            animation = tween(durationMillis = 3600, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "orb_spin"
     )
 
-    val orbDescription = stringResource(R.string.cd_voice_orb)
+    val desc = stringResource(R.string.cd_voice_orb)
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .sizeIn(maxWidth = 340.dp, maxHeight = 340.dp)
+            .sizeIn(maxWidth = 320.dp, maxHeight = 320.dp)
             .aspectRatio(1f)
-            .semantics { contentDescription = orbDescription }
+            .semantics { contentDescription = desc }
             .testTag("voice_orb")
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -174,24 +145,23 @@ fun VoiceOrb(
             val center = Offset(size.width / 2f, size.height / 2f)
             val baseRadius = size.minDimension * 0.255f
 
-            val stateScale = when (callState) {
-                VoiceCallState.Idle -> 0.96f + 0.045f * breath
-                VoiceCallState.Connecting -> 1.0f + 0.06f * breath
-                VoiceCallState.Listening -> 1.0f + 0.04f * breath + smoothLevel * 0.22f
+            val scale = when (callState) {
+                VoiceCallState.Idle -> 0.96f + 0.04f * breath
+                VoiceCallState.Connecting, is VoiceCallState.Reconnecting -> 1.0f + 0.05f * breath
+                VoiceCallState.Listening -> 1.0f + 0.03f * breath + smoothLevel * 0.22f
                 VoiceCallState.Thinking -> 1.02f + 0.05f * breath
-                VoiceCallState.Speaking -> 1.02f + 0.05f * breath + smoothLevel * 0.28f
-                is VoiceCallState.Reconnecting -> 0.95f + 0.06f * breath
+                VoiceCallState.Speaking -> 1.02f + 0.04f * breath + smoothLevel * 0.28f
                 is VoiceCallState.Error -> 0.93f
             }
-            val orbRadius = baseRadius * stateScale
+            val radius = baseRadius * scale
 
-            // 1. Deep atmospheric radial nebula halo
-            val haloRadius = orbRadius * (1.85f + smoothLevel * 0.55f)
+            // 1. Deep cyan-to-blue radial glow halo
+            val haloRadius = radius * (1.92f + smoothLevel * 0.55f)
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        primaryAccent.copy(alpha = 0.24f + smoothLevel * 0.22f),
-                        secondaryAccent.copy(alpha = 0.09f + smoothLevel * 0.08f),
+                        primaryColor.copy(alpha = 0.28f + smoothLevel * 0.22f),
+                        secondaryColor.copy(alpha = 0.14f + smoothLevel * 0.10f),
                         Color.Transparent
                     ),
                     center = center,
@@ -201,166 +171,136 @@ fun VoiceOrb(
                 center = center
             )
 
-            // 2. Barge-in instant interruption ripple
+            // 2. Barge-in pulse ring
             if (animatedBargeIn > 0.01f) {
-                val expand = 1f + (1f - animatedBargeIn) * 0.95f
                 drawCircle(
-                    color = ListenCyan.copy(alpha = animatedBargeIn * 0.65f),
-                    radius = orbRadius * expand,
+                    color = NeonCyan.copy(alpha = animatedBargeIn * 0.7f),
+                    radius = radius * (1.05f + (1f - animatedBargeIn) * 0.95f),
                     center = center,
-                    style = Stroke(width = 3.dp.toPx() * animatedBargeIn)
+                    style = Stroke(width = 2.6.dp.toPx() * animatedBargeIn)
                 )
             }
 
-            // 3. Three organic concentric acoustic wave rings
+            // 3. Three organic harmonic wave rings
             val ringCount = if (callState == VoiceCallState.Idle) 2 else 3
-            for (ringIdx in 0 until ringCount) {
-                val ringFactor = 1.24f + ringIdx * 0.22f
+            for (ring in 0 until ringCount) {
+                val factor = 1.24f + ring * 0.21f
                 val waveAmp = when (callState) {
                     VoiceCallState.Idle -> 2.5.dp.toPx()
                     VoiceCallState.Connecting, is VoiceCallState.Reconnecting -> 4.dp.toPx()
                     VoiceCallState.Thinking -> 6.dp.toPx()
-                    VoiceCallState.Listening -> 4.dp.toPx() + smoothLevel * (12f + ringIdx * 6f).dp.toPx()
-                    VoiceCallState.Speaking -> 5.dp.toPx() + smoothLevel * (16f + ringIdx * 7f).dp.toPx()
+                    VoiceCallState.Listening -> 4.dp.toPx() + smoothLevel * (12f + ring * 6f).dp.toPx()
+                    VoiceCallState.Speaking -> 5.dp.toPx() + smoothLevel * (16f + ring * 7f).dp.toPx()
                     is VoiceCallState.Error -> 2.dp.toPx()
                 }
-                val freq = 3 + ringIdx
-                val speedSign = if (ringIdx % 2 == 0) 1f else -1.2f
+                val freq = 3 + ring
+                val dir = if (ring % 2 == 0) 1f else -1.15f
                 val path = Path()
                 val segments = 72
                 for (i in 0..segments) {
                     val angle = (i.toFloat() / segments) * (2f * PI.toFloat())
-                    val harmonic = sin(angle * freq + phase * speedSign + ringIdx * 1.4f) *
-                        cos(angle * 2f - phase * 0.7f)
-                    val r = orbRadius * ringFactor + harmonic * waveAmp
+                    val harmonic = sin(angle * freq + phase * dir + ring * 1.3f) *
+                        cos(angle * 2f - phase * 0.75f)
+                    val r = radius * factor + harmonic * waveAmp
                     val x = center.x + r * cos(angle)
                     val y = center.y + r * sin(angle)
                     if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
                 }
                 path.close()
-                val ringAlpha = (0.34f - ringIdx * 0.09f + smoothLevel * 0.25f).coerceIn(0.06f, 0.75f)
+                val alpha = (0.36f - ring * 0.09f + smoothLevel * 0.26f).coerceIn(0.08f, 0.78f)
                 drawPath(
                     path = path,
-                    color = (if (ringIdx == 0) primaryAccent else secondaryAccent).copy(alpha = ringAlpha),
-                    style = Stroke(width = (1.6f - ringIdx * 0.35f).dp.toPx())
+                    color = (if (ring == 0) primaryColor else secondaryColor).copy(alpha = alpha),
+                    style = Stroke(width = (1.6f - ring * 0.3f).dp.toPx())
                 )
             }
 
-            // 4. Orbital arc sweeps during Connecting / Thinking / Reconnecting / Speaking
+            // 4. Orbital sweep arc while Connecting / Thinking / Speaking / Reconnecting
             if (callState == VoiceCallState.Connecting ||
                 callState == VoiceCallState.Thinking ||
-                callState is VoiceCallState.Reconnecting ||
-                callState == VoiceCallState.Speaking
+                callState == VoiceCallState.Speaking ||
+                callState is VoiceCallState.Reconnecting
             ) {
-                val arcRadius = orbRadius * 1.13f
-                val arcTopLeft = Offset(center.x - arcRadius, center.y - arcRadius)
-                val arcSize = Size(arcRadius * 2f, arcRadius * 2f)
+                val arcR = radius * 1.13f
+                val topLeft = Offset(center.x - arcR, center.y - arcR)
+                val arcSize = Size(arcR * 2f, arcR * 2f)
                 drawArc(
                     brush = Brush.sweepGradient(
                         0f to Color.Transparent,
-                        0.5f to primaryAccent.copy(alpha = 0.85f),
+                        0.5f to primaryColor.copy(alpha = 0.9f),
                         1f to Color.Transparent
                     ),
                     startAngle = spinDeg,
-                    sweepAngle = if (callState == VoiceCallState.Thinking) 135f else 90f,
+                    sweepAngle = if (callState == VoiceCallState.Thinking) 140f else 95f,
                     useCenter = false,
-                    topLeft = arcTopLeft,
+                    topLeft = topLeft,
                     size = arcSize,
-                    style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
-                )
-                drawArc(
-                    color = secondaryAccent.copy(alpha = 0.45f),
-                    startAngle = spinDeg + 180f,
-                    sweepAngle = 58f,
-                    useCenter = false,
-                    topLeft = arcTopLeft,
-                    size = arcSize,
-                    style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+                    style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
                 )
             }
 
-            // 5. Sculpted obsidian core sphere with metallic rim
+            // 5. Glass cyan-to-blue core sphere
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        primaryAccent.copy(alpha = 0.92f),
-                        secondaryAccent.copy(alpha = 0.65f),
-                        ObsidianCard,
-                        ObsidianBase
+                        primaryColor.copy(alpha = 0.88f),
+                        secondaryColor.copy(alpha = 0.74f),
+                        SlateSurface,
+                        NavyBackground
                     ),
-                    center = Offset(
-                        center.x - orbRadius * 0.24f,
-                        center.y - orbRadius * 0.26f
-                    ),
-                    radius = orbRadius * 1.25f
+                    center = Offset(center.x - radius * 0.24f, center.y - radius * 0.28f),
+                    radius = radius * 1.28f
                 ),
-                radius = orbRadius,
+                radius = radius,
                 center = center
             )
 
-            // Subtle inner specular highlight
+            // Specular highlight
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        Color.White.copy(alpha = 0.22f + smoothLevel * 0.16f),
+                        Color.White.copy(alpha = 0.28f + smoothLevel * 0.14f),
                         Color.Transparent
                     ),
-                    center = Offset(
-                        center.x - orbRadius * 0.28f,
-                        center.y - orbRadius * 0.30f
-                    ),
-                    radius = orbRadius * 0.62f
+                    center = Offset(center.x - radius * 0.28f, center.y - radius * 0.30f),
+                    radius = radius * 0.6f
                 ),
-                radius = orbRadius * 0.62f,
-                center = Offset(
-                    center.x - orbRadius * 0.28f,
-                    center.y - orbRadius * 0.30f
-                )
+                radius = radius * 0.6f,
+                center = Offset(center.x - radius * 0.28f, center.y - radius * 0.30f)
             )
 
-            // Precision hairline bezel around core
+            // Crisp metallic cyan-blue border
             drawCircle(
                 brush = Brush.linearGradient(
-                    colors = listOf(
-                        primaryAccent.copy(alpha = 0.8f),
-                        Color.White.copy(alpha = 0.12f),
-                        secondaryAccent.copy(alpha = 0.5f)
-                    ),
-                    start = Offset(center.x - orbRadius, center.y - orbRadius),
-                    end = Offset(center.x + orbRadius, center.y + orbRadius)
+                    colors = listOf(primaryColor.copy(alpha = 0.9f), Color.White.copy(alpha = 0.18f), secondaryColor.copy(alpha = 0.7f)),
+                    start = Offset(center.x - radius, center.y - radius),
+                    end = Offset(center.x + radius, center.y + radius)
                 ),
-                radius = orbRadius,
+                radius = radius,
                 center = center,
-                style = Stroke(width = 1.5.dp.toPx())
+                style = Stroke(width = 1.6.dp.toPx())
             )
 
-            // Center minimal acoustic bar glyph reflecting real-time voice amplitude
+            // Inner 5-bar live equalizer glyph
             val barCount = 5
-            val barWidth = 3.dp.toPx()
-            val barSpacing = 8.5.dp.toPx()
-            val totalWidth = (barCount - 1) * barSpacing
-            val startX = center.x - totalWidth / 2f
+            val barWidth = 3.2.dp.toPx()
+            val barSpacing = 9.dp.toPx()
+            val startX = center.x - ((barCount - 1) * barSpacing) / 2f
             for (b in 0 until barCount) {
-                val centerWeight = 1f - kotlin.math.abs(b - 2) * 0.24f
-                val animFactor = when (callState) {
-                    VoiceCallState.Idle -> 0.24f + 0.12f * sin(phase + b * 0.8f)
-                    VoiceCallState.Listening ->
-                        (0.26f + smoothLevel * 0.95f * centerWeight + 0.10f * sin(phase * 2.2f + b))
-                            .coerceIn(0.18f, 1.1f)
-                    VoiceCallState.Speaking ->
-                        (0.32f + smoothLevel * 1.1f * centerWeight + 0.16f * sin(phase * 2.8f + b * 1.1f))
-                            .coerceIn(0.22f, 1.2f)
-                    VoiceCallState.Thinking, VoiceCallState.Connecting ->
-                        0.32f + 0.25f * sin(phase * 2.0f + b * 0.9f)
-                    is VoiceCallState.Reconnecting -> 0.22f + 0.16f * breath
-                    is VoiceCallState.Error -> 0.18f
+                val weight = 1f - abs(b - 2) * 0.22f
+                val factor = when (callState) {
+                    VoiceCallState.Idle -> 0.26f + 0.10f * sin(phase + b * 0.8f)
+                    VoiceCallState.Listening -> (0.28f + smoothLevel * 0.95f * weight + 0.10f * sin(phase * 2.2f + b)).coerceIn(0.18f, 1.15f)
+                    VoiceCallState.Speaking -> (0.34f + smoothLevel * 1.1f * weight + 0.16f * sin(phase * 2.8f + b * 1.1f)).coerceIn(0.22f, 1.2f)
+                    VoiceCallState.Thinking, VoiceCallState.Connecting, is VoiceCallState.Reconnecting -> 0.34f + 0.24f * sin(phase * 2f + b * 0.9f)
+                    is VoiceCallState.Error -> 0.2f
                 }
-                val barHalfHeight = (orbRadius * 0.27f * centerWeight * animFactor).coerceAtLeast(3.dp.toPx())
+                val halfH = (radius * 0.29f * weight * factor).coerceAtLeast(3.dp.toPx())
                 val x = startX + b * barSpacing
                 drawLine(
-                    color = Color.White.copy(alpha = if (isMuted && callState == VoiceCallState.Listening) 0.35f else 0.9f),
-                    start = Offset(x, center.y - barHalfHeight),
-                    end = Offset(x, center.y + barHalfHeight),
+                    color = Color.White.copy(alpha = if (isMuted && callState == VoiceCallState.Listening) 0.4f else 0.96f),
+                    start = Offset(x, center.y - halfH),
+                    end = Offset(x, center.y + halfH),
                     strokeWidth = barWidth,
                     cap = StrokeCap.Round
                 )

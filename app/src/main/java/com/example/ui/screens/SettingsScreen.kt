@@ -1,14 +1,13 @@
 package com.example.ui.screens
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,12 +15,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,28 +26,22 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Key
-import androidx.compose.material.icons.rounded.NetworkCheck
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -62,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -70,85 +62,85 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.personamanager.PersonaManager
-import com.example.personamanager.PersonaProfile
-import com.example.settingsstore.AppSettings
-import com.example.settingsstore.VadSensitivity
-import com.example.ui.theme.ChampagneBright
-import com.example.ui.theme.ChampagneGold
-import com.example.ui.theme.ChampagneWash
-import com.example.ui.theme.IvoryPrimary
-import com.example.ui.theme.ObsidianBase
-import com.example.ui.theme.ObsidianCard
-import com.example.ui.theme.ObsidianElevated
-import com.example.ui.theme.ObsidianHairline
-import com.example.ui.theme.ObsidianHairlineGold
-import com.example.ui.theme.ObsidianVoid
-import com.example.ui.theme.SlateMuted
-import com.example.ui.theme.SlateSecondary
-import com.example.ui.theme.StatusCoral
+import com.example.core.config.ApiMode
+import com.example.core.config.AppConfig
+import com.example.core.config.VoiceProvider
+import com.example.core.personas.PersonaManager
+import com.example.ui.SettingsActionState
+import com.example.ui.theme.CallRed
+import com.example.ui.theme.CoolGrey
+import com.example.ui.theme.CrispWhite
+import com.example.ui.theme.CyanBlueBrush
+import com.example.ui.theme.NavyBackground
+import com.example.ui.theme.NeonCyan
+import com.example.ui.theme.SlateBorder
+import com.example.ui.theme.SlateSurface
+import com.example.ui.theme.SlateSurfaceAlt
 import com.example.ui.theme.StatusGreen
-import com.example.voiceengine.ConnectionTestResult
-import com.example.voiceprofiles.VoiceProvider
+import kotlinx.coroutines.delay
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
-    settings: AppSettings,
-    connectionTestResult: ConnectionTestResult,
-    feedbackMessage: String?,
-    getMaskedKey: (VoiceProvider) -> String,
-    onSelectProvider: (VoiceProvider) -> Unit,
-    onSelectModel: (VoiceProvider, String) -> Unit,
-    onSaveApiKey: (VoiceProvider, String) -> Unit,
-    onClearApiKey: (VoiceProvider) -> Unit,
-    onTestConnection: (VoiceProvider, String, String?) -> Unit,
-    onSelectPersona: (PersonaProfile) -> Unit,
-    onSaveCustomContext: (String) -> Unit,
-    onToggleBargeIn: (Boolean) -> Unit,
-    onToggleAutoReconnect: (Boolean) -> Unit,
-    onToggleTranscript: (Boolean) -> Unit,
-    onSelectVadSensitivity: (VadSensitivity) -> Unit,
-    onClearFeedback: () -> Unit,
-    onBack: () -> Unit
+    config: AppConfig,
+    actionState: SettingsActionState,
+    getSavedApiKey: (VoiceProvider, ApiMode) -> String,
+    onDetectModels: (ApiMode, VoiceProvider, String, String) -> Unit,
+    onSaveAndConnect: (ApiMode, VoiceProvider, String, String, String, String) -> Unit,
+    onClearActionState: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    BackHandler(onBack = onBack)
+    val clipboard = LocalClipboardManager.current
 
-    var apiKeyDraft by remember(settings.provider) { mutableStateOf("") }
-    var showKeyText by remember { mutableStateOf(false) }
-    var customModelDraft by remember(settings.provider, settings.activeModel) {
-        mutableStateOf(settings.activeModel)
+    var apiMode by remember(config.apiMode) { mutableStateOf(config.apiMode) }
+    var provider by remember(config.provider) { mutableStateOf(config.provider) }
+    var baseUrl by remember(config.customBaseUrl) { mutableStateOf(config.customBaseUrl) }
+    var apiKey by remember(provider, apiMode) { mutableStateOf(getSavedApiKey(provider, apiMode)) }
+    var showKey by remember { mutableStateOf(false) }
+    var selectedModel by remember(provider, config.geminiModel, config.openAiModel) {
+        mutableStateOf(
+            when (provider) {
+                VoiceProvider.GOOGLE_GEMINI -> config.geminiModel
+                VoiceProvider.OPENAI -> config.openAiModel
+            }
+        )
     }
-    var contextDraft by remember(settings.customContext) { mutableStateOf(settings.customContext) }
+    var selectedPersonaId by remember(config.selectedPersonaId) { mutableStateOf(config.selectedPersonaId) }
 
-    val maskedStoredKey = remember(
-        settings.provider,
-        settings.hasGeminiKey,
-        settings.hasOpenAiKey
-    ) {
-        getMaskedKey(settings.provider)
+    var providerMenuOpen by remember { mutableStateOf(false) }
+    var modelMenuOpen by remember { mutableStateOf(false) }
+    var personaMenuOpen by remember { mutableStateOf(false) }
+
+    val availableModels = remember(provider, config.detectedModels) {
+        (config.detectedModels + provider.defaultModels).distinct()
+    }
+    val selectedPersona = remember(selectedPersonaId) { PersonaManager.findById(selectedPersonaId) }
+
+    LaunchedEffect(config.detectedModels) {
+        if (config.detectedModels.isNotEmpty() && selectedModel !in config.detectedModels) {
+            selectedModel = config.detectedModels.first()
+        }
     }
 
-    LaunchedEffect(feedbackMessage) {
-        if (feedbackMessage != null) {
-            kotlinx.coroutines.delay(2600)
-            onClearFeedback()
+    LaunchedEffect(actionState) {
+        if (actionState is SettingsActionState.Success) {
+            delay(2600)
+            onClearActionState()
         }
     }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
-            .background(ObsidianVoid)
+            .background(NavyBackground)
             .statusBarsPadding()
-            .navigationBarsPadding()
             .imePadding()
     ) {
-        // Top Navigation Bar
+        // Top Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp),
+                .padding(start = 8.dp, end = 20.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
@@ -157,53 +149,17 @@ fun SettingsScreen(
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = stringResource(R.string.cd_navigate_back),
-                    tint = IvoryPrimary
+                    contentDescription = stringResource(R.string.cd_back),
+                    tint = CrispWhite
                 )
             }
-            Column(modifier = Modifier.padding(start = 4.dp)) {
-                Text(
-                    text = stringResource(R.string.settings_title),
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = IvoryPrimary
-                )
-                Text(
-                    text = stringResource(R.string.settings_subtitle),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = SlateMuted
-                )
-            }
-        }
-
-        AnimatedVisibility(visible = feedbackMessage != null) {
-            feedbackMessage?.let { msg ->
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = StatusGreen.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, StatusGreen.copy(alpha = 0.4f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 4.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = null,
-                            tint = StatusGreen,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = IvoryPrimary
-                        )
-                    }
-                }
-            }
+            Text(
+                text = stringResource(R.string.settings_title),
+                style = MaterialTheme.typography.headlineMedium.copy(
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = CrispWhite
+            )
         }
 
         Column(
@@ -211,603 +167,433 @@ fun SettingsScreen(
                 .fillMaxWidth()
                 .weight(1f)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
-            Column(
+            // Segmented Pill Toggle: Direct API / Custom API
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .widthIn(max = 620.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp)
+                    .height(54.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(SlateSurface)
+                    .border(1.dp, SlateBorder, RoundedCornerShape(16.dp))
+                    .padding(4.dp)
             ) {
-                // 1. Voice Provider Section
-                SettingsSectionCard(
-                    title = "AI Voice Provider",
-                    subtitle = "Switch seamlessly between native real-time WebSocket engines",
-                    icon = Icons.Rounded.GraphicEq
-                ) {
-                    VoiceProvider.entries.forEach { provider ->
-                        val selected = settings.provider == provider
-                        val hasKey = if (provider == VoiceProvider.GEMINI_LIVE) {
-                            settings.hasGeminiKey
-                        } else {
-                            settings.hasOpenAiKey
-                        }
-                        Surface(
-                            onClick = { onSelectProvider(provider) },
-                            shape = RoundedCornerShape(16.dp),
-                            color = if (selected) ChampagneWash else ObsidianBase,
-                            border = BorderStroke(
-                                1.dp,
-                                if (selected) ObsidianHairlineGold else ObsidianHairline
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("provider_${provider.id}")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text(
-                                            text = provider.displayName,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = if (selected) ChampagneBright else IvoryPrimary
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(50))
-                                                .background(
-                                                    if (hasKey) StatusGreen.copy(alpha = 0.14f)
-                                                    else ObsidianElevated
-                                                )
-                                                .padding(horizontal = 8.dp, vertical = 2.dp)
-                                        ) {
-                                            Text(
-                                                text = if (hasKey) "Key Saved" else "No Key",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if (hasKey) StatusGreen else SlateMuted
-                                            )
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    Text(
-                                        text = provider.subtitle,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = SlateSecondary
-                                    )
-                                }
-                                if (selected) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = "Active provider",
-                                        tint = ChampagneGold,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "REALTIME MODEL",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SlateMuted
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                ApiMode.entries.forEach { mode ->
+                    val selected = apiMode == mode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(12.dp))
+                            .then(
+                                if (selected) Modifier.background(CyanBlueBrush)
+                                else Modifier.background(Color.Transparent)
+                            )
+                            .clickable { apiMode = mode }
+                            .testTag("api_mode_${mode.id}"),
+                        contentAlignment = Alignment.Center
                     ) {
-                        settings.provider.availableModels.forEach { modelId ->
-                            val isSelected = settings.activeModel == modelId
-                            Surface(
-                                onClick = {
-                                    customModelDraft = modelId
-                                    onSelectModel(settings.provider, modelId)
-                                },
-                                shape = RoundedCornerShape(50),
-                                color = if (isSelected) ChampagneWash else ObsidianBase,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (isSelected) ObsidianHairlineGold else ObsidianHairline
-                                ),
-                                modifier = Modifier.height(48.dp)
+                        Text(
+                            text = mode.label,
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                            ),
+                            color = if (selected) CrispWhite else CoolGrey
+                        )
+                    }
+                }
+            }
+
+            // Custom API Base URL (revealed cleanly when Custom API is active)
+            AnimatedVisibility(visible = apiMode == ApiMode.CUSTOM) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.settings_base_url),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = CoolGrey
+                    )
+                    OutlinedTextField(
+                        value = baseUrl,
+                        onValueChange = { baseUrl = it },
+                        placeholder = {
+                            Text(
+                                text = stringResource(R.string.settings_base_url_placeholder),
+                                color = CoolGrey.copy(alpha = 0.6f)
+                            )
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        colors = settingsFieldColors(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_base_url_input")
+                    )
+                }
+            }
+
+            // 1. Provider Dropdown
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_provider),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = CoolGrey
+                )
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    DropdownTriggerRow(
+                        onClick = { providerMenuOpen = true },
+                        testTag = "settings_provider_dropdown",
+                        leading = {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(NavyBackground)
+                                    .border(1.5.dp, NeonCyan, CircleShape),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Box(
-                                    modifier = Modifier.padding(horizontal = 14.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = modelId,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (isSelected) ChampagneBright else SlateSecondary
-                                    )
-                                }
+                                Text(
+                                    text = provider.badgeLetter,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = NeonCyan
+                                )
                             }
+                        },
+                        label = provider.displayName,
+                        isPlaceholder = false
+                    )
+                    DropdownMenu(
+                        expanded = providerMenuOpen,
+                        onDismissRequest = { providerMenuOpen = false },
+                        containerColor = SlateSurfaceAlt
+                    ) {
+                        VoiceProvider.entries.forEach { item ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(item.displayName, color = CrispWhite)
+                                },
+                                onClick = {
+                                    provider = item
+                                    providerMenuOpen = false
+                                }
+                            )
                         }
                     }
                 }
+            }
 
-                // 2. Encrypted API Key Vault + One-Tap Live Test
-                SettingsSectionCard(
-                    title = "Secure API Key Vault",
-                    subtitle = settings.provider.apiKeyHint,
-                    icon = Icons.Rounded.Key
-                ) {
-                    if (maskedStoredKey.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(ObsidianBase)
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text(
-                                    text = "STORED SECURELY",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = StatusGreen
-                                )
-                                Text(
-                                    text = maskedStoredKey,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = IvoryPrimary
+            // 2. API Key Input (Show/Hide Eye + One-Tap Paste Clipboard)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_api_key),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = CoolGrey
+                )
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    placeholder = {
+                        Text(
+                            text = provider.keyPlaceholder,
+                            color = CoolGrey.copy(alpha = 0.65f)
+                        )
+                    },
+                    singleLine = true,
+                    visualTransformation = if (showKey) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    trailingIcon = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { showKey = !showKey },
+                                modifier = Modifier.testTag("settings_toggle_key_visibility")
+                            ) {
+                                Icon(
+                                    imageVector = if (showKey) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                    contentDescription = stringResource(R.string.cd_show_key),
+                                    tint = CoolGrey
                                 )
                             }
                             IconButton(
-                                onClick = { onClearApiKey(settings.provider) },
-                                modifier = Modifier.testTag("clear_api_key_button")
+                                onClick = {
+                                    val pasted = clipboard.getText()?.text?.trim().orEmpty()
+                                    if (pasted.isNotEmpty()) apiKey = pasted
+                                },
+                                modifier = Modifier.testTag("settings_paste_key")
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = stringResource(R.string.action_clear_key),
-                                    tint = StatusCoral
+                                    imageVector = Icons.Outlined.ContentPaste,
+                                    contentDescription = stringResource(R.string.cd_paste_key),
+                                    tint = CoolGrey
                                 )
                             }
                         }
-                    }
-
-                    OutlinedTextField(
-                        value = apiKeyDraft,
-                        onValueChange = { apiKeyDraft = it },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("api_key_input"),
-                        label = {
-                            Text(
-                                if (maskedStoredKey.isEmpty()) "Enter ${settings.provider.shortName} API Key"
-                                else "Replace API Key"
-                            )
-                        },
-                        placeholder = { Text(settings.provider.apiKeyPlaceholder) },
-                        singleLine = true,
-                        visualTransformation = if (showKeyText) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        trailingIcon = {
-                            IconButton(onClick = { showKeyText = !showKeyText }) {
-                                Icon(
-                                    imageVector = if (showKeyText) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                    contentDescription = stringResource(R.string.cd_toggle_key_visibility),
-                                    tint = SlateSecondary
-                                )
-                            }
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ChampagneGold,
-                            unfocusedBorderColor = ObsidianHairline,
-                            focusedLabelColor = ChampagneGold,
-                            unfocusedLabelColor = SlateSecondary,
-                            cursorColor = ChampagneGold,
-                            focusedTextColor = IvoryPrimary,
-                            unfocusedTextColor = IvoryPrimary
-                        )
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                if (apiKeyDraft.isNotBlank()) {
-                                    onSaveApiKey(settings.provider, apiKeyDraft)
-                                    apiKeyDraft = ""
-                                    showKeyText = false
-                                }
-                            },
-                            enabled = apiKeyDraft.isNotBlank(),
-                            shape = RoundedCornerShape(50),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = ChampagneGold,
-                                contentColor = ObsidianVoid,
-                                disabledContainerColor = ObsidianElevated,
-                                disabledContentColor = SlateMuted
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("save_api_key_button")
-                        ) {
-                            Text(
-                                text = stringResource(R.string.action_save_key),
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                onTestConnection(
-                                    settings.provider,
-                                    customModelDraft.ifBlank { settings.activeModel },
-                                    apiKeyDraft.takeIf { it.isNotBlank() }
-                                )
-                            },
-                            enabled = connectionTestResult !is ConnectionTestResult.Testing,
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, ObsidianHairlineGold),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = ChampagneBright),
-                            modifier = Modifier
-                                .weight(1.3f)
-                                .height(48.dp)
-                                .testTag("test_connection_button")
-                        ) {
-                            if (connectionTestResult is ConnectionTestResult.Testing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = ChampagneGold
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Testing…")
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.NetworkCheck,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "Test Connection",
-                                    style = MaterialTheme.typography.labelLarge
-                                )
-                            }
-                        }
-                    }
-
-                    // Connection Test Result Banner
-                    AnimatedVisibility(
-                        visible = connectionTestResult is ConnectionTestResult.Success ||
-                            connectionTestResult is ConnectionTestResult.Failure
-                    ) {
-                        when (connectionTestResult) {
-                            is ConnectionTestResult.Success -> {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(StatusGreen.copy(alpha = 0.14f))
-                                        .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = null,
-                                        tint = StatusGreen,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = connectionTestResult.detail,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = StatusGreen
-                                    )
-                                }
-                            }
-                            is ConnectionTestResult.Failure -> {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(StatusCoral.copy(alpha = 0.14f))
-                                        .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ErrorOutline,
-                                        contentDescription = null,
-                                        tint = StatusCoral,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = connectionTestResult.message,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = StatusCoral
-                                    )
-                                }
-                            }
-                            else -> Unit
-                        }
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Lock,
-                            contentDescription = null,
-                            tint = SlateMuted,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.settings_security_note),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = SlateMuted
-                        )
-                    }
-                }
-
-                // 3. Expert Persona Engine (20–25 Years Experience)
-                SettingsSectionCard(
-                    title = "Expert Persona Engine",
-                    subtitle = "20–25 years real-world maturity · English, Hindi & Hinglish",
-                    icon = Icons.Rounded.AutoAwesome
-                ) {
-                    PersonaManager.personas.forEach { persona ->
-                        val isSelected = settings.selectedPersonaId == persona.id
-                        Surface(
-                            onClick = { onSelectPersona(persona) },
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (isSelected) ChampagneWash else ObsidianBase,
-                            border = BorderStroke(
-                                1.dp,
-                                if (isSelected) ObsidianHairlineGold else ObsidianHairline
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("persona_${persona.id}")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(13.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text(
-                                            text = persona.title,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = if (isSelected) ChampagneBright else IvoryPrimary
-                                        )
-                                        Text(
-                                            text = persona.yearsBadge,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = ChampagneGold
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = persona.subtitle,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = SlateSecondary
-                                    )
-                                }
-                                if (isSelected) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = "Active persona",
-                                        tint = ChampagneGold,
-                                        modifier = Modifier.size(19.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(4.dp))
-                    OutlinedTextField(
-                        value = contextDraft,
-                        onValueChange = {
-                            contextDraft = it
-                            onSaveCustomContext(it)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Custom Brief / Knowledge Hook (Optional)") },
-                        placeholder = {
-                            Text("e.g., My business sells B2B SaaS in India; prefer direct concise coaching.")
-                        },
-                        minLines = 2,
-                        maxLines = 4,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = ChampagneGold,
-                            unfocusedBorderColor = ObsidianHairline,
-                            focusedLabelColor = ChampagneGold,
-                            unfocusedLabelColor = SlateSecondary,
-                            cursorColor = ChampagneGold,
-                            focusedTextColor = IvoryPrimary,
-                            unfocusedTextColor = IvoryPrimary
-                        )
-                    )
-                }
-
-                // 4. Live Audio & VAD Controls
-                SettingsSectionCard(
-                    title = "Conversation & VAD",
-                    subtitle = "Hands-free interruption & connection resilience",
-                    icon = Icons.Rounded.GraphicEq
-                ) {
-                    SettingsToggleRow(
-                        title = "Instant Barge-In",
-                        subtitle = "Stop AI playback the moment you begin speaking",
-                        checked = settings.bargeInEnabled,
-                        onCheckedChange = onToggleBargeIn,
-                        testTag = "toggle_barge_in"
-                    )
-                    SettingsToggleRow(
-                        title = "Auto-Reconnect",
-                        subtitle = "Automatically recover dropped WebSocket sessions",
-                        checked = settings.autoReconnect,
-                        onCheckedChange = onToggleAutoReconnect,
-                        testTag = "toggle_auto_reconnect"
-                    )
-                    SettingsToggleRow(
-                        title = "Live Captions",
-                        subtitle = "Show real-time transcript overlay on the voice screen",
-                        checked = settings.showLiveTranscript,
-                        onCheckedChange = onToggleTranscript,
-                        testTag = "toggle_live_transcript"
-                    )
-
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "VAD SENSITIVITY",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SlateMuted
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        VadSensitivity.entries.forEach { level ->
-                            val selected = settings.vadSensitivity == level
-                            Surface(
-                                onClick = { onSelectVadSensitivity(level) },
-                                shape = RoundedCornerShape(50),
-                                color = if (selected) ChampagneWash else ObsidianBase,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (selected) ObsidianHairlineGold else ObsidianHairline
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = level.label,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = if (selected) ChampagneBright else SlateSecondary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    colors = settingsFieldColors(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_api_key_input")
+                )
             }
+
+            // 3. Model Auto-Detect + Dropdown
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_model),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = CoolGrey
+                    )
+                    IconButton(
+                        onClick = { onDetectModels(apiMode, provider, baseUrl, apiKey) },
+                        enabled = actionState !is SettingsActionState.DetectingModels,
+                        modifier = Modifier.testTag("settings_detect_models")
+                    ) {
+                        if (actionState is SettingsActionState.DetectingModels) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = NeonCyan
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = stringResource(R.string.cd_detect_models),
+                                tint = NeonCyan,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                }
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    DropdownTriggerRow(
+                        onClick = { modelMenuOpen = true },
+                        testTag = "settings_model_dropdown",
+                        label = selectedModel.ifBlank { stringResource(R.string.settings_model_placeholder) },
+                        isPlaceholder = selectedModel.isBlank()
+                    )
+                    DropdownMenu(
+                        expanded = modelMenuOpen,
+                        onDismissRequest = { modelMenuOpen = false },
+                        containerColor = SlateSurfaceAlt
+                    ) {
+                        availableModels.forEach { modelId ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = modelId,
+                                        color = if (modelId == selectedModel) NeonCyan else CrispWhite
+                                    )
+                                },
+                                onClick = {
+                                    selectedModel = modelId
+                                    modelMenuOpen = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 4. Persona Dropdown
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_persona),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = CoolGrey
+                )
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    DropdownTriggerRow(
+                        onClick = { personaMenuOpen = true },
+                        testTag = "settings_persona_dropdown",
+                        label = selectedPersona.title,
+                        isPlaceholder = false
+                    )
+                    DropdownMenu(
+                        expanded = personaMenuOpen,
+                        onDismissRequest = { personaMenuOpen = false },
+                        containerColor = SlateSurfaceAlt
+                    ) {
+                        PersonaManager.personas.forEach { persona ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = persona.title,
+                                        color = if (persona.id == selectedPersonaId) NeonCyan else CrispWhite
+                                    )
+                                },
+                                onClick = {
+                                    selectedPersonaId = persona.id
+                                    personaMenuOpen = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Inline Save/Detect Status Feedback
+            AnimatedVisibility(
+                visible = actionState is SettingsActionState.Success || actionState is SettingsActionState.Error
+            ) {
+                when (actionState) {
+                    is SettingsActionState.Success -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = StatusGreen.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, StatusGreen.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = actionState.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = StatusGreen,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                    is SettingsActionState.Error -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = CallRed.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, CallRed.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = actionState.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = CallRed,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Primary Full-Width Save & Connect Button
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(CyanBlueBrush)
+            ) {
+                Button(
+                    onClick = {
+                        onSaveAndConnect(
+                            apiMode,
+                            provider,
+                            baseUrl,
+                            apiKey,
+                            selectedModel,
+                            selectedPersonaId
+                        )
+                    },
+                    enabled = actionState !is SettingsActionState.Saving,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.Transparent,
+                        contentColor = CrispWhite,
+                        disabledContainerColor = Color.Transparent,
+                        disabledContentColor = CrispWhite.copy(alpha = 0.7f)
+                    ),
+                    contentPadding = PaddingValues(0.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("settings_save_connect_button")
+                ) {
+                    if (actionState is SettingsActionState.Saving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = CrispWhite
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Connecting...",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.settings_save_connect),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 }
 
 @Composable
-private fun SettingsSectionCard(
-    title: String,
-    subtitle: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit
+private fun DropdownTriggerRow(
+    onClick: () -> Unit,
+    testTag: String,
+    label: String,
+    isPlaceholder: Boolean,
+    leading: (@Composable () -> Unit)? = null
 ) {
     Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = ObsidianCard,
-        border = BorderStroke(1.dp, ObsidianHairline),
-        modifier = Modifier.fillMaxWidth()
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = SlateSurface,
+        border = BorderStroke(1.dp, SlateBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(58.dp)
+            .testTag(testTag)
     ) {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.weight(1f)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(ChampagneWash),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = ChampagneGold,
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
-                Column {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = IvoryPrimary
-                    )
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = SlateMuted
-                    )
-                }
+                if (leading != null) leading()
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (isPlaceholder) CoolGrey.copy(alpha = 0.65f) else CrispWhite
+                )
             }
-            content()
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowDown,
+                contentDescription = null,
+                tint = CoolGrey
+            )
         }
     }
 }
 
 @Composable
-private fun SettingsToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    testTag: String
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                color = IvoryPrimary
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = SlateMuted
-            )
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            modifier = Modifier.testTag(testTag),
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = ObsidianVoid,
-                checkedTrackColor = ChampagneGold,
-                uncheckedThumbColor = SlateSecondary,
-                uncheckedTrackColor = ObsidianBase,
-                uncheckedBorderColor = ObsidianHairline
-            )
-        )
-    }
-}
+private fun settingsFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedContainerColor = SlateSurface,
+    unfocusedContainerColor = SlateSurface,
+    focusedBorderColor = NeonCyan,
+    unfocusedBorderColor = SlateBorder,
+    cursorColor = NeonCyan,
+    focusedTextColor = CrispWhite,
+    unfocusedTextColor = CrispWhite
+)

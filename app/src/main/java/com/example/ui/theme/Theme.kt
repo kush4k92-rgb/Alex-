@@ -8,33 +8,31 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
 
 private val VesperDarkColorScheme = darkColorScheme(
-    primary = ChampagneGold,
-    onPrimary = ObsidianVoid,
-    primaryContainer = ChampagneWash,
-    onPrimaryContainer = ChampagneBright,
-    secondary = ListenCyan,
-    onSecondary = ObsidianVoid,
-    secondaryContainer = ObsidianElevated,
-    onSecondaryContainer = IvoryPrimary,
-    tertiary = ThinkViolet,
-    onTertiary = ObsidianVoid,
-    background = ObsidianBase,
-    onBackground = IvoryPrimary,
-    surface = ObsidianCard,
-    onSurface = IvoryPrimary,
-    surfaceVariant = ObsidianElevated,
-    onSurfaceVariant = SlateSecondary,
-    outline = ObsidianHairline,
-    outlineVariant = ObsidianHairlineGold,
-    error = StatusCoral,
-    onError = ObsidianVoid
+    primary = NeonCyan,
+    onPrimary = NavyBackground,
+    primaryContainer = CyanGlowWash,
+    onPrimaryContainer = CrispWhite,
+    secondary = ElectricBlue,
+    onSecondary = CrispWhite,
+    secondaryContainer = SlateSurfaceAlt,
+    onSecondaryContainer = CrispWhite,
+    background = NavyBackground,
+    onBackground = CrispWhite,
+    surface = SlateSurface,
+    onSurface = CrispWhite,
+    surfaceVariant = SlateSurfaceAlt,
+    onSurfaceVariant = CoolGrey,
+    outline = SlateBorder,
+    outlineVariant = CyanGlowBorder,
+    error = CallRed,
+    onError = CrispWhite
 )
 
 val VesperShapes = Shapes(
     small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(18.dp),
-    large = RoundedCornerShape(24.dp),
-    extraLarge = RoundedCornerShape(32.dp)
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(28.dp)
 )
 
 @Composable

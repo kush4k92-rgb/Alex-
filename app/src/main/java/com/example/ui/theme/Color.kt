@@ -1,36 +1,27 @@
 package com.example.ui.theme
 
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 
-// Deep Obsidian Luxury Palette
-val ObsidianVoid = Color(0xFF07080B)
-val ObsidianBase = Color(0xFF0B0D12)
-val ObsidianCard = Color(0xFF131620)
-val ObsidianElevated = Color(0xFF1B1F2C)
-val ObsidianGlass = Color(0xCC12151E)
-val ObsidianHairline = Color(0x1EFFFFFF)
-val ObsidianHairlineGold = Color(0x45D8B878)
+// Strict Deep Dark Navy + Neon Cyan / Electric Blue Design System
+val NavyBackground = Color(0xFF080E1A)
+val NavyNavBar = Color(0xFF0B1220)
+val SlateSurface = Color(0xFF101828)
+val SlateSurfaceAlt = Color(0xFF131C2E)
+val SlateBorder = Color(0xFF24324A)
 
-// Liquid Champagne Gold Brand Accents
-val ChampagneGold = Color(0xFFD8B878)
-val ChampagneBright = Color(0xFFF2DAA8)
-val ChampagneDim = Color(0xFF8C7548)
-val ChampagneWash = Color(0x1FD8B878)
+val NeonCyan = Color(0xFF32DFF5)
+val ElectricBlue = Color(0xFF007BFF)
+val CyanGlowWash = Color(0x1F32DFF5)
+val CyanGlowBorder = Color(0x8832DFF5)
 
-// Typography Neutrals
-val IvoryPrimary = Color(0xFFF4F1EA)
-val SlateSecondary = Color(0xFFA0A7B5)
-val SlateMuted = Color(0xFF666E7E)
+val CrispWhite = Color(0xFFFFFFFF)
+val CoolGrey = Color(0xFF8A9BB2)
+val MutedGrey = Color(0xFF5D6E85)
 
-// Real-Time Voice State Accents
-val ListenCyan = Color(0xFF5CD6EB)
-val ThinkViolet = Color(0xFFB19CFF)
-val SpeakAmber = Color(0xFFEDCA7A)
-val ReconnectAmber = Color(0xFFE6AC5E)
-val StatusGreen = Color(0xFF5CC89B)
-val StatusCoral = Color(0xFFE67F6F)
-val CallEndCrimson = Color(0xFFC84D4D)
+val CallRed = Color(0xFFE04F5F)
+val StatusGreen = Color(0xFF2DD4A0)
 
-// Subtle Gender / Archetype Accents
-val MaleSlateBlue = Color(0xFF7FA9D6)
-val FemaleRoseGold = Color(0xFFDFA995)
+val CyanBlueBrush: Brush = Brush.linearGradient(
+    colors = listOf(NeonCyan, ElectricBlue)
+)

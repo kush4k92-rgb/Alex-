@@ -3,22 +3,22 @@ package com.example.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.personamanager.PersonaManager
-import com.example.personamanager.PersonaProfile
-import com.example.settingsstore.AppSettings
-import com.example.settingsstore.SettingsRepository
-import com.example.settingsstore.VadSensitivity
-import com.example.voiceengine.ConnectionTestResult
-import com.example.voiceengine.ConnectionTester
-import com.example.voiceengine.PreviewState
-import com.example.voiceengine.TranscriptEntry
-import com.example.voiceengine.VoiceCallState
-import com.example.voiceengine.VoiceSessionController
-import com.example.voiceprofiles.VoiceProfile
-import com.example.voiceprofiles.VoiceProvider
-import com.example.voiceprofiles.VoiceRegistry
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import com.example.core.config.ApiMode
+import com.example.core.config.AppConfig
+import com.example.core.config.ConfigRepository
+import com.example.core.config.ModelDetectResult
+import com.example.core.config.ModelDetector
+import com.example.core.config.VoiceProvider
+import com.example.core.personas.PersonaManager
+import com.example.core.personas.PersonaProfile
+import com.example.core.sessions.SessionRecord
+import com.example.core.sessions.SessionRepository
+import com.example.core.voice_engine.TranscriptEntry
+import com.example.core.voice_engine.VoiceCallState
+import com.example.core.voice_engine.VoiceSessionController
+import com.example.core.voices.PreviewState
+import com.example.core.voices.VoiceProfile
+import com.example.core.voices.VoiceRegistry
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -27,18 +27,32 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+sealed interface SettingsActionState {
+    data object Idle : SettingsActionState
+    data object DetectingModels : SettingsActionState
+    data object Saving : SettingsActionState
+    data class Success(val message: String) : SettingsActionState
+    data class Error(val message: String) : SettingsActionState
+}
+
 class VesperViewModel(application: Application) : AndroidViewModel(application) {
 
-    val settingsRepository = SettingsRepository(application)
-    private val sessionController = VoiceSessionController(application, settingsRepository)
+    private val configRepository = ConfigRepository(application)
+    private val sessionRepository = SessionRepository(application)
+    private val sessionController = VoiceSessionController(
+        context = application,
+        configRepository = configRepository,
+        sessionRepository = sessionRepository
+    )
 
-    val settings: StateFlow<AppSettings> = settingsRepository.settings
+    val config: StateFlow<AppConfig> = configRepository.config
+    val sessions: StateFlow<List<SessionRecord>> = sessionRepository.sessions
 
-    val activeVoice: StateFlow<VoiceProfile> = settings
+    val activeVoice: StateFlow<VoiceProfile> = config
         .map { VoiceRegistry.findById(it.selectedVoiceId) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, VoiceRegistry.defaultVoice)
 
-    val activePersona: StateFlow<PersonaProfile> = settings
+    val activePersona: StateFlow<PersonaProfile> = config
         .map { PersonaManager.findById(it.selectedPersonaId) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, PersonaManager.defaultPersona)
 
@@ -50,80 +64,37 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     val bargeInPulse: StateFlow<Long> = sessionController.bargeInPulse
     val previewState: StateFlow<PreviewState> = sessionController.previewPlayer.state
 
-    private val _sessionSeconds = MutableStateFlow(0L)
-    val sessionSeconds: StateFlow<Long> = _sessionSeconds.asStateFlow()
+    private val _settingsAction = MutableStateFlow<SettingsActionState>(SettingsActionState.Idle)
+    val settingsAction: StateFlow<SettingsActionState> = _settingsAction.asStateFlow()
 
-    private val _connectionTestResult = MutableStateFlow<ConnectionTestResult>(ConnectionTestResult.Idle)
-    val connectionTestResult: StateFlow<ConnectionTestResult> = _connectionTestResult.asStateFlow()
-
-    private val _settingsFeedback = MutableStateFlow<String?>(null)
-    val settingsFeedback: StateFlow<String?> = _settingsFeedback.asStateFlow()
-
-    private var timerJob: Job? = null
-
-    init {
-        viewModelScope.launch {
-            callState.collect { state ->
-                if (state.isActive) {
-                    startTimerIfNeeded()
-                } else {
-                    stopTimer()
-                }
-            }
-        }
-    }
-
-    private fun startTimerIfNeeded() {
-        if (timerJob != null) return
-        _sessionSeconds.value = 0L
-        timerJob = viewModelScope.launch {
-            while (true) {
-                delay(1000L)
-                _sessionSeconds.value += 1L
-            }
-        }
-    }
-
-    private fun stopTimer() {
-        timerJob?.cancel()
-        timerJob = null
-        _sessionSeconds.value = 0L
-    }
+    fun getSavedApiKey(provider: VoiceProvider, apiMode: ApiMode): String =
+        configRepository.getApiKey(provider, apiMode)
 
     fun startVoiceSession() {
-        sessionController.startSession(settings.value)
+        sessionController.startSession(config.value)
     }
 
     fun endVoiceSession() {
-        sessionController.endSession()
+        sessionController.endSession(saveToHistory = true)
     }
 
     fun toggleMute() {
         sessionController.toggleMute()
     }
 
+    fun toggleCaptions() {
+        configRepository.setShowLiveCaptions(!config.value.showLiveCaptions)
+    }
+
     fun dismissCallError() {
         sessionController.dismissError()
     }
 
-    fun toggleTranscript() {
-        settingsRepository.setShowLiveTranscript(!settings.value.showLiveTranscript)
-    }
-
-    fun setShowLiveTranscript(enabled: Boolean) {
-        settingsRepository.setShowLiveTranscript(enabled)
-    }
-
-    fun clearTranscript() {
-        sessionController.clearTranscript()
-    }
-
     fun selectVoice(voice: VoiceProfile) {
         val wasActive = callState.value.isActive
-        settingsRepository.setSelectedVoice(voice.id)
+        configRepository.setSelectedVoice(voice.id)
         if (wasActive) {
-            // Seamlessly restart live session with new API voice
-            sessionController.startSession(settings.value.copy(selectedVoiceId = voice.id))
+            sessionController.startSession(config.value.copy(selectedVoiceId = voice.id))
         }
     }
 
@@ -135,87 +106,79 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         sessionController.stopPreview()
     }
 
-    fun setProvider(provider: VoiceProvider) {
-        if (callState.value.isActive) {
-            sessionController.endSession()
-        }
-        sessionController.stopPreview()
-        settingsRepository.setProvider(provider)
-        _connectionTestResult.value = ConnectionTestResult.Idle
+    fun deleteSession(sessionId: String) {
+        sessionRepository.deleteSession(sessionId)
     }
 
-    fun setModel(provider: VoiceProvider, model: String) {
-        settingsRepository.setModel(provider, model)
-        _connectionTestResult.value = ConnectionTestResult.Idle
-    }
-
-    fun saveApiKey(provider: VoiceProvider, apiKey: String) {
-        try {
-            settingsRepository.saveApiKey(provider, apiKey)
-            _connectionTestResult.value = ConnectionTestResult.Idle
-            _settingsFeedback.value = if (apiKey.isBlank()) {
-                "${provider.shortName} key removed from vault"
-            } else {
-                "${provider.shortName} key encrypted & saved"
-            }
-        } catch (e: Exception) {
-            _settingsFeedback.value = e.message ?: "Failed to save key securely"
-        }
-    }
-
-    fun clearApiKey(provider: VoiceProvider) {
-        settingsRepository.clearApiKey(provider)
-        _connectionTestResult.value = ConnectionTestResult.Idle
-        _settingsFeedback.value = "${provider.shortName} key cleared"
-    }
-
-    fun getMaskedApiKey(provider: VoiceProvider): String =
-        settingsRepository.getMaskedApiKey(provider)
-
-    fun testConnection(provider: VoiceProvider, model: String, draftKey: String?) {
-        val keyToTest = draftKey?.trim()?.takeIf { it.isNotEmpty() }
-            ?: settingsRepository.getApiKey(provider)
+    fun detectModels(
+        apiMode: ApiMode,
+        provider: VoiceProvider,
+        customBaseUrl: String,
+        draftApiKey: String
+    ) {
+        val keyToUse = draftApiKey.trim().ifEmpty { configRepository.getApiKey(provider, apiMode) }
         viewModelScope.launch {
-            _connectionTestResult.value = ConnectionTestResult.Testing
-            val result = ConnectionTester.test(
-                provider = provider,
-                model = model,
-                apiKey = keyToTest
-            )
-            _connectionTestResult.value = result
+            _settingsAction.value = SettingsActionState.DetectingModels
+            when (val result = ModelDetector.detectModels(apiMode, provider, customBaseUrl, keyToUse)) {
+                is ModelDetectResult.Success -> {
+                    configRepository.saveDetectedModels(provider, result.models)
+                    _settingsAction.value = SettingsActionState.Success(
+                        "${result.models.size} models detected (${result.latencyMs}ms)"
+                    )
+                }
+                is ModelDetectResult.Failure -> {
+                    _settingsAction.value = SettingsActionState.Error(result.message)
+                }
+            }
         }
     }
 
-    fun clearConnectionTestResult() {
-        _connectionTestResult.value = ConnectionTestResult.Idle
+    fun saveAndConnect(
+        apiMode: ApiMode,
+        provider: VoiceProvider,
+        customBaseUrl: String,
+        draftApiKey: String,
+        selectedModel: String,
+        personaId: String
+    ) {
+        val keyToUse = draftApiKey.trim().ifEmpty { configRepository.getApiKey(provider, apiMode) }
+        if (keyToUse.isEmpty()) {
+            _settingsAction.value = SettingsActionState.Error("Enter an API key first.")
+            return
+        }
+        if (apiMode == ApiMode.CUSTOM && !customBaseUrl.trim().startsWith("https://")) {
+            _settingsAction.value = SettingsActionState.Error("Enter a valid https:// Base URL.")
+            return
+        }
+
+        viewModelScope.launch {
+            _settingsAction.value = SettingsActionState.Saving
+            when (val result = ModelDetector.detectModels(apiMode, provider, customBaseUrl, keyToUse)) {
+                is ModelDetectResult.Success -> {
+                    configRepository.saveDetectedModels(provider, result.models)
+                    val resolvedModel = selectedModel.trim().ifEmpty { result.models.firstOrNull() ?: provider.defaultModel }
+                    configRepository.saveConnectionConfig(
+                        apiMode = apiMode,
+                        provider = provider,
+                        customBaseUrl = customBaseUrl,
+                        apiKey = keyToUse,
+                        model = resolvedModel,
+                        personaId = personaId
+                    )
+                    _settingsAction.value = SettingsActionState.Success("Connected & saved (${result.latencyMs}ms)")
+                }
+                is ModelDetectResult.Failure -> {
+                    _settingsAction.value = SettingsActionState.Error(result.message)
+                }
+            }
+        }
     }
 
-    fun selectPersona(persona: PersonaProfile) {
-        settingsRepository.setSelectedPersona(persona.id)
-    }
-
-    fun setCustomContext(contextText: String) {
-        settingsRepository.setCustomContext(contextText)
-    }
-
-    fun setBargeInEnabled(enabled: Boolean) {
-        settingsRepository.setBargeInEnabled(enabled)
-    }
-
-    fun setAutoReconnect(enabled: Boolean) {
-        settingsRepository.setAutoReconnect(enabled)
-    }
-
-    fun setVadSensitivity(sensitivity: VadSensitivity) {
-        settingsRepository.setVadSensitivity(sensitivity)
-    }
-
-    fun clearSettingsFeedback() {
-        _settingsFeedback.value = null
+    fun clearSettingsAction() {
+        _settingsAction.value = SettingsActionState.Idle
     }
 
     override fun onCleared() {
-        stopTimer()
         sessionController.release()
         super.onCleared()
     }

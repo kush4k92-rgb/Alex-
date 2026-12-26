@@ -1,9 +1,10 @@
-package com.example.voiceengine
+package com.example.core.voice_engine
 
 import android.content.Context
 import android.util.Base64
 import android.util.Log
-import com.example.voiceprofiles.VoiceProvider
+import com.example.core.config.ApiMode
+import com.example.core.config.VoiceProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,15 +25,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Native WebSocket implementation of the OpenAI Realtime API (24kHz full-duplex PCM16).
- * Handles both GA (`gpt-realtime`, `gpt-realtime-2`) and legacy preview (`gpt-4o-realtime-preview`)
- * session update schemas seamlessly with server_vad barge-in and exponential-backoff reconnect.
+ * OpenAI Realtime API bidirectional WebSocket engine with automated server_vad,
+ * instant barge-in interruption, auto-reconnect, and Direct/Custom API routing.
  */
 class OpenAiRealtimeEngine(
     private val context: Context
 ) : VoiceEngine {
 
-    override val provider: VoiceProvider = VoiceProvider.OPENAI_REALTIME
+    override val provider: VoiceProvider = VoiceProvider.OPENAI
 
     private val client = OkHttpClient.Builder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -65,14 +65,24 @@ class OpenAiRealtimeEngine(
         connectWebSocket(config)
     }
 
+    private fun buildWebSocketUrl(config: VoiceEngineConfig): String {
+        val encodedModel = URLEncoder.encode(config.model.trim(), "UTF-8")
+        if (config.apiMode == ApiMode.CUSTOM && config.customBaseUrl.isNotBlank()) {
+            val wsBase = config.customBaseUrl
+                .trim()
+                .trimEnd('/')
+                .replaceFirst(Regex("^https://"), "wss://")
+                .replaceFirst(Regex("^http://"), "ws://")
+            return "$wsBase/realtime?model=$encodedModel"
+        }
+        return "wss://api.openai.com/v1/realtime?model=$encodedModel"
+    }
+
     private fun connectWebSocket(config: VoiceEngineConfig) {
         if (isStopped.get()) return
-        val encodedModel = URLEncoder.encode(config.model.trim(), "UTF-8")
-        val url = "wss://api.openai.com/v1/realtime?model=$encodedModel"
         val isLegacyPreview = config.model.contains("preview", ignoreCase = true)
-
         val requestBuilder = Request.Builder()
-            .url(url)
+            .url(buildWebSocketUrl(config))
             .addHeader("Authorization", "Bearer ${config.apiKey.trim()}")
         if (isLegacyPreview) {
             requestBuilder.addHeader("OpenAI-Beta", "realtime=v1")
@@ -98,23 +108,22 @@ class OpenAiRealtimeEngine(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (isStopped.get()) return
-                Log.w(TAG, "OpenAI WS closed code=$code reason=$reason")
-                scheduleReconnect(reason.ifBlank { "Connection closed" })
+                scheduleReconnect()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (isStopped.get()) return
-                val httpCode = response?.code
-                Log.e(TAG, "OpenAI WS failure http=$httpCode msg=${t.message}", t)
-                if (httpCode == 401 || httpCode == 403 || httpCode == 404) {
-                    val msg = when (httpCode) {
-                        401, 403 -> "Your OpenAI API key was rejected or lacks Realtime access."
-                        else -> "Realtime model '${config.model}' is unavailable for this key."
+                val code = response?.code
+                Log.e(TAG, "OpenAI WS failure code=$code msg=${t.message}", t)
+                if (code == 401 || code == 403 || code == 404) {
+                    val msg = when (code) {
+                        401, 403 -> "API key rejected or lacks Realtime access."
+                        else -> "Model '${config.model}' unavailable."
                     }
                     stopInternal(emitIdle = false)
                     callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = true))
                 } else {
-                    scheduleReconnect(t.localizedMessage ?: "Network interrupted")
+                    scheduleReconnect()
                 }
             }
         })
@@ -123,17 +132,14 @@ class OpenAiRealtimeEngine(
     private fun sendSessionUpdate(ws: WebSocket, config: VoiceEngineConfig, isLegacyPreview: Boolean) {
         val turnDetection = JSONObject().apply {
             put("type", "server_vad")
-            put("threshold", config.vadSensitivity.openAiThreshold)
+            put("threshold", 0.5)
             put("prefix_padding_ms", 280)
-            put("silence_duration_ms", config.vadSensitivity.silenceDurationMs)
-            put("interrupt_response", config.bargeInEnabled)
+            put("silence_duration_ms", 500)
+            put("interrupt_response", true)
             put("create_response", true)
         }
-
         val sessionObj = JSONObject().apply {
-            if (!isLegacyPreview) {
-                put("type", "realtime")
-            }
+            if (!isLegacyPreview) put("type", "realtime")
             put("modalities", JSONArray().put("audio").put("text"))
             put("instructions", config.systemInstruction)
             put("voice", config.voice.openAiVoiceId)
@@ -143,22 +149,12 @@ class OpenAiRealtimeEngine(
             put("turn_detection", turnDetection)
             put("temperature", 0.75)
         }
-
-        val event = JSONObject().apply {
-            put("type", "session.update")
-            put("session", sessionObj)
-        }
-        ws.send(event.toString())
+        ws.send(JSONObject().put("type", "session.update").put("session", sessionObj).toString())
     }
 
     private fun handleServerEvent(ws: WebSocket, rawJson: String) {
         if (isStopped.get()) return
-        val event = try {
-            JSONObject(rawJson)
-        } catch (e: Exception) {
-            Log.w(TAG, "Malformed OpenAI event", e)
-            return
-        }
+        val event = try { JSONObject(rawJson) } catch (_: Exception) { return }
 
         when (event.optString("type")) {
             "session.created", "session.updated" -> {
@@ -167,10 +163,8 @@ class OpenAiRealtimeEngine(
                     callbacks?.onStateChanged(VoiceCallState.Listening)
                 }
             }
-
             "input_audio_buffer.speech_started" -> {
-                val cfg = activeConfig
-                if (cfg?.bargeInEnabled == true && isAssistantSpeaking.get()) {
+                if (isAssistantSpeaking.get()) {
                     isAssistantSpeaking.set(false)
                     audioPipeline?.flushPlayback()
                     ws.send(JSONObject().put("type", "response.cancel").toString())
@@ -178,20 +172,13 @@ class OpenAiRealtimeEngine(
                 }
                 callbacks?.onStateChanged(VoiceCallState.Listening)
             }
-
             "input_audio_buffer.speech_stopped" -> {
-                if (!isAssistantSpeaking.get()) {
-                    callbacks?.onStateChanged(VoiceCallState.Thinking)
-                }
+                if (!isAssistantSpeaking.get()) callbacks?.onStateChanged(VoiceCallState.Thinking)
             }
-
             "conversation.item.input_audio_transcription.completed" -> {
                 val text = event.optString("transcript").trim()
-                if (text.isNotEmpty()) {
-                    callbacks?.onUserTranscript(text, append = false, isFinal = true)
-                }
+                if (text.isNotEmpty()) callbacks?.onUserTranscript(text, append = false, isFinal = true)
             }
-
             "response.audio.delta", "response.output_audio.delta" -> {
                 val delta = event.optString("delta")
                 if (delta.isNotEmpty()) {
@@ -202,36 +189,28 @@ class OpenAiRealtimeEngine(
                     audioPipeline?.enqueuePlayback(pcmBytes)
                 }
             }
-
             "response.audio_transcript.delta", "response.output_audio_transcript.delta" -> {
                 val delta = event.optString("delta")
-                if (delta.isNotEmpty()) {
-                    callbacks?.onAssistantTranscript(delta, append = true, isFinal = false)
-                }
+                if (delta.isNotEmpty()) callbacks?.onAssistantTranscript(delta, append = true, isFinal = false)
             }
-
             "response.audio_transcript.done", "response.output_audio_transcript.done" -> {
                 callbacks?.onAssistantTranscript("", append = false, isFinal = true)
             }
-
             "response.done" -> {
                 isAssistantSpeaking.set(false)
                 callbacks?.onStateChanged(VoiceCallState.Listening)
             }
-
             "error" -> {
-                val errObj = event.optJSONObject("error")
-                val code = errObj?.optString("code").orEmpty()
-                val msg = errObj?.optString("message").orEmpty()
-                    .ifBlank { "OpenAI Realtime API returned an error." }
-                Log.e(TAG, "OpenAI Realtime error code=$code msg=$msg")
-                // Ignore harmless cancellation race when user interrupts right as turn ends
+                val err = event.optJSONObject("error")
+                val code = err?.optString("code").orEmpty()
+                val msg = err?.optString("message").orEmpty().ifBlank { "Realtime API error." }
                 if (code == "response_cancel_not_active") return
-                if (code == "invalid_api_key" || code == "insufficient_quota") {
-                    stopInternal(emitIdle = false)
-                    callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = true))
+                if (code == "rate_limit_exceeded") {
+                    scheduleReconnect()
                 } else {
-                    callbacks?.onStateChanged(VoiceCallState.Error(msg))
+                    val isAuth = code == "invalid_api_key" || code == "insufficient_quota"
+                    if (isAuth) stopInternal(emitIdle = false)
+                    callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = isAuth))
                 }
             }
         }
@@ -247,59 +226,40 @@ class OpenAiRealtimeEngine(
                 callbacks?.onInputAmplitude(rms)
                 if (pcmBytes.isNotEmpty() && isSessionReady.get() && !isStopped.get()) {
                     val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
-                    val msg = JSONObject().apply {
-                        put("type", "input_audio_buffer.append")
-                        put("audio", b64)
-                    }
+                    val msg = JSONObject()
+                        .put("type", "input_audio_buffer.append")
+                        .put("audio", b64)
                     webSocket?.send(msg.toString())
                 }
             },
-            onOutputAmplitude = { rms ->
-                callbacks?.onOutputAmplitude(rms)
-            }
+            onOutputAmplitude = { rms -> callbacks?.onOutputAmplitude(rms) }
         )
         pipeline.setMuted(isMuted.get())
         if (!pipeline.start()) {
             stopInternal(emitIdle = false)
-            callbacks?.onStateChanged(
-                VoiceCallState.Error("Could not start microphone audio stream. Check mic permissions.")
-            )
+            callbacks?.onStateChanged(VoiceCallState.Error("Microphone unavailable. Check permission."))
             return
         }
         audioPipeline = pipeline
     }
 
-    private fun scheduleReconnect(reason: String) {
+    private fun scheduleReconnect() {
         val cfg = activeConfig ?: return
-        if (!cfg.autoReconnect || isStopped.get()) {
-            stopInternal(emitIdle = false)
-            callbacks?.onStateChanged(VoiceCallState.Error(reason))
-            return
-        }
+        if (isStopped.get()) return
         val attempt = reconnectAttempts.incrementAndGet()
         if (attempt > MAX_RECONNECT_ATTEMPTS) {
             stopInternal(emitIdle = false)
-            callbacks?.onStateChanged(
-                VoiceCallState.Error("Connection lost after $MAX_RECONNECT_ATTEMPTS attempts. Tap Start to retry.")
-            )
+            callbacks?.onStateChanged(VoiceCallState.Error("Connection lost. Tap to reconnect."))
             return
         }
         isSessionReady.set(false)
         isAssistantSpeaking.set(false)
         audioPipeline?.flushPlayback()
-        callbacks?.onStateChanged(
-            VoiceCallState.Reconnecting(
-                attempt = attempt,
-                maxAttempts = MAX_RECONNECT_ATTEMPTS,
-                message = "Reconnecting ($attempt/$MAX_RECONNECT_ATTEMPTS)…"
-            )
-        )
+        callbacks?.onStateChanged(VoiceCallState.Reconnecting(attempt, MAX_RECONNECT_ATTEMPTS))
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(1200L * (1 shl (attempt - 1)))
-            if (!isStopped.get()) {
-                connectWebSocket(cfg)
-            }
+            if (!isStopped.get()) connectWebSocket(cfg)
         }
     }
 
@@ -308,9 +268,7 @@ class OpenAiRealtimeEngine(
         audioPipeline?.setMuted(muted)
     }
 
-    override fun stop() {
-        stopInternal(emitIdle = true)
-    }
+    override fun stop() = stopInternal(emitIdle = true)
 
     private fun stopInternal(emitIdle: Boolean) {
         if (isStopped.getAndSet(true)) return
@@ -318,17 +276,13 @@ class OpenAiRealtimeEngine(
         reconnectJob = null
         isSessionReady.set(false)
         isAssistantSpeaking.set(false)
-        try {
-            webSocket?.close(1000, "User ended session")
-        } catch (_: Exception) {}
+        try { webSocket?.close(1000, "Session ended") } catch (_: Exception) {}
         webSocket = null
         audioPipeline?.release()
         audioPipeline = null
         callbacks?.onInputAmplitude(0f)
         callbacks?.onOutputAmplitude(0f)
-        if (emitIdle) {
-            callbacks?.onStateChanged(VoiceCallState.Idle)
-        }
+        if (emitIdle) callbacks?.onStateChanged(VoiceCallState.Idle)
     }
 
     fun release() {

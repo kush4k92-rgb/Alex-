@@ -1,4 +1,4 @@
-package com.example.settingsstore
+package com.example.core.config
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
@@ -12,8 +12,8 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Hardware-backed Android Keystore (AES-256-GCM) vault for storing user-entered API keys.
- * Zero plaintext keys on disk and zero third-party deprecated crypto library dependencies.
+ * Hardware-backed Android Keystore (AES-256-GCM) vault for user-entered API keys.
+ * Zero plaintext keys on disk and zero hardcoded credentials.
  */
 class SecureKeyStore(context: Context) {
 
@@ -61,7 +61,7 @@ class SecureKeyStore(context: Context) {
             prefs.edit().putString(key, payload).apply()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to encrypt secret for key=$key", e)
-            throw IllegalStateException("Could not securely store API key on this device.", e)
+            throw IllegalStateException("Unable to encrypt API key on this device.", e)
         }
     }
 
@@ -99,5 +99,6 @@ class SecureKeyStore(context: Context) {
 
         const val KEY_GEMINI_API = "gemini_api_key"
         const val KEY_OPENAI_API = "openai_api_key"
+        const val KEY_CUSTOM_API = "custom_api_key"
     }
 }

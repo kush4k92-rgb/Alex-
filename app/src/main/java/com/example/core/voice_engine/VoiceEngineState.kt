@@ -1,8 +1,8 @@
-package com.example.voiceengine
+package com.example.core.voice_engine
 
-import com.example.settingsstore.VadSensitivity
-import com.example.voiceprofiles.VoiceProfile
-import com.example.voiceprofiles.VoiceProvider
+import com.example.core.config.ApiMode
+import com.example.core.config.VoiceProvider
+import com.example.core.voices.VoiceProfile
 import java.util.UUID
 
 sealed interface VoiceCallState {
@@ -13,8 +13,7 @@ sealed interface VoiceCallState {
     data object Speaking : VoiceCallState
     data class Reconnecting(
         val attempt: Int,
-        val maxAttempts: Int,
-        val message: String
+        val maxAttempts: Int
     ) : VoiceCallState
     data class Error(
         val message: String,
@@ -40,14 +39,13 @@ data class TranscriptEntry(
 )
 
 data class VoiceEngineConfig(
+    val apiMode: ApiMode,
     val provider: VoiceProvider,
+    val customBaseUrl: String,
     val model: String,
     val apiKey: String,
     val voice: VoiceProfile,
-    val systemInstruction: String,
-    val vadSensitivity: VadSensitivity,
-    val bargeInEnabled: Boolean,
-    val autoReconnect: Boolean
+    val systemInstruction: String
 )
 
 interface VoiceEngineCallbacks {
@@ -59,11 +57,6 @@ interface VoiceEngineCallbacks {
     fun onBargeIn()
 }
 
-/**
- * Provider-agnostic real-time Voice-to-Voice streaming contract.
- * New providers (ElevenLabs, Deepgram, Cartesia, custom backend proxy) implement this interface
- * without touching the UI, PersonaManager, or SettingsStore.
- */
 interface VoiceEngine {
     val provider: VoiceProvider
     fun start(config: VoiceEngineConfig, callbacks: VoiceEngineCallbacks)

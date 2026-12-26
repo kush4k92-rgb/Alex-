@@ -1,4 +1,4 @@
-package com.example.voiceengine
+package com.example.core.voice_engine
 
 import android.annotation.SuppressLint
 import android.content.Context
@@ -25,12 +25,8 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Low-latency bidirectional PCM audio pipeline with:
- * - Hardware AcousticEchoCanceler & NoiseSuppressor (hands-free speakerphone ready)
- * - Configurable input sample rate (16kHz Gemini Live / 24kHz OpenAI Realtime)
- * - 24kHz PCM16 streaming playback with instant barge-in flush
- * - Real-time RMS amplitude metering for Voice Orb reactivity & local VAD
- * - Zero robotic system TTS.
+ * Full-duplex PCM audio pipeline with hardware AEC, NoiseSuppressor,
+ * 16kHz/24kHz mic capture, 24kHz streaming playback, and zero-latency barge-in flush.
  */
 class AudioPipeline(
     context: Context,
@@ -58,9 +54,6 @@ class AudioPipeline(
     private var previousSpeakerphone: Boolean = false
     private var audioModeConfigured = false
 
-    val hasQueuedAudio: Boolean
-        get() = !playbackQueue.isEmpty
-
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
         if (isReleased.get()) return false
@@ -71,10 +64,7 @@ class AudioPipeline(
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        if (minRecordBuffer <= 0) {
-            Log.e(TAG, "Invalid AudioRecord buffer size for $inputSampleRate Hz")
-            return false
-        }
+        if (minRecordBuffer <= 0) return false
 
         val recordBufferSize = maxOf(minRecordBuffer * 2, inputSampleRate / 5 * 2)
         val recorder = try {
@@ -91,7 +81,6 @@ class AudioPipeline(
         }
 
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            Log.e(TAG, "AudioRecord did not initialize properly")
             recorder.release()
             return false
         }
@@ -140,22 +129,14 @@ class AudioPipeline(
     private fun attachAudioEffects(sessionId: Int) {
         try {
             if (AcousticEchoCanceler.isAvailable()) {
-                echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply {
-                    enabled = true
-                }
+                echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "AcousticEchoCanceler unavailable", e)
-        }
+        } catch (_: Exception) {}
         try {
             if (NoiseSuppressor.isAvailable()) {
-                noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply {
-                    enabled = true
-                }
+                noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "NoiseSuppressor unavailable", e)
-        }
+        } catch (_: Exception) {}
     }
 
     @Suppress("DEPRECATION")
@@ -168,9 +149,7 @@ class AudioPipeline(
                 manager.isSpeakerphoneOn = true
                 audioModeConfigured = true
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not configure communication audio mode", e)
-        }
+        } catch (_: Exception) {}
     }
 
     @Suppress("DEPRECATION")
@@ -181,31 +160,28 @@ class AudioPipeline(
                 manager.isSpeakerphoneOn = previousSpeakerphone
                 manager.mode = previousAudioMode
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not restore audio mode", e)
+        } catch (_: Exception) {
         } finally {
             audioModeConfigured = false
         }
     }
 
     private fun startRecordLoop(recorder: AudioRecord) {
-        // ~40ms chunk size for responsive real-time latency
         val chunkBytes = (inputSampleRate / 25) * 2
         recordJob = scope.launch {
             val buffer = ByteArray(chunkBytes)
             while (isActive && !isReleased.get()) {
                 val read = try {
                     recorder.read(buffer, 0, buffer.size)
-                } catch (e: Exception) {
-                    Log.w(TAG, "AudioRecord read stopped", e)
+                } catch (_: Exception) {
                     break
                 }
                 if (read > 0) {
-                    val rms = if (isMuted.get()) 0f else computeNormalizedRms(buffer, read)
-                    if (!isMuted.get()) {
-                        onMicChunk(buffer.copyOf(read), rms)
-                    } else {
+                    if (isMuted.get()) {
                         onMicChunk(ByteArray(0), 0f)
+                    } else {
+                        val rms = computeNormalizedRms(buffer, read)
+                        onMicChunk(buffer.copyOf(read), rms)
                     }
                 }
             }
@@ -222,8 +198,7 @@ class AudioPipeline(
                     currentGen = latestGen
                     continue
                 }
-                val rms = computeNormalizedRms(chunk, chunk.size)
-                onOutputAmplitude(rms)
+                onOutputAmplitude(computeNormalizedRms(chunk, chunk.size))
                 try {
                     var offset = 0
                     while (offset < chunk.size && isActive && !isReleased.get()) {
@@ -235,9 +210,7 @@ class AudioPipeline(
                         if (written <= 0) break
                         offset += written
                     }
-                } catch (e: Exception) {
-                    Log.w(TAG, "AudioTrack write error", e)
-                }
+                } catch (_: Exception) {}
                 if (playbackQueue.isEmpty) {
                     onOutputAmplitude(0f)
                 }
@@ -248,16 +221,11 @@ class AudioPipeline(
     fun enqueuePlayback(pcm16Bytes: ByteArray) {
         if (isReleased.get() || pcm16Bytes.isEmpty()) return
         if (playbackQueue.trySend(pcm16Bytes).isFailure) {
-            // Drop oldest frame only under extreme backpressure to stay real-time
             playbackQueue.tryReceive()
             playbackQueue.trySend(pcm16Bytes)
         }
     }
 
-    /**
-     * True zero-latency barge-in flush: immediately drops queued AI speech
-     * and flushes hardware AudioTrack buffers without closing the mic.
-     */
     fun flushPlayback() {
         playbackGeneration.incrementAndGet()
         while (playbackQueue.tryReceive().isSuccess) {
@@ -271,9 +239,7 @@ class AudioPipeline(
                     track.play()
                 }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "AudioTrack flush error", e)
-        }
+        } catch (_: Exception) {}
         onOutputAmplitude(0f)
     }
 
@@ -286,12 +252,8 @@ class AudioPipeline(
         recordJob?.cancel()
         playbackJob?.cancel()
         playbackQueue.close()
-        try {
-            echoCanceler?.release()
-        } catch (_: Exception) {}
-        try {
-            noiseSuppressor?.release()
-        } catch (_: Exception) {}
+        try { echoCanceler?.release() } catch (_: Exception) {}
+        try { noiseSuppressor?.release() } catch (_: Exception) {}
         try {
             audioRecord?.apply {
                 if (recordingState == AudioRecord.RECORDSTATE_RECORDING) stop()
@@ -332,7 +294,6 @@ class AudioPipeline(
                 i += 2
             }
             val rms = sqrt(sumSq / sampleCount).toFloat()
-            // Gentle boost for responsive visual orb metering
             return min(1f, rms * 3.8f)
         }
     }

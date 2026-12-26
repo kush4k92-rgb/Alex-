@@ -1,9 +1,10 @@
-package com.example.voiceengine
+package com.example.core.voice_engine
 
 import android.content.Context
 import android.util.Base64
 import android.util.Log
-import com.example.voiceprofiles.VoiceProvider
+import com.example.core.config.ApiMode
+import com.example.core.config.VoiceProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,17 +26,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Native WebSocket implementation of the Gemini Live API (BidiGenerateContent).
- * - Streams 16kHz PCM16 up and plays 24kHz PCM16 down in real time
- * - Enables input & output live audio transcriptions
- * - Supports server + client-side VAD barge-in interruption
- * - Automatic exponential-backoff reconnect for transient drops
+ * Gemini Live API bidirectional WebSocket engine with automated VAD,
+ * instant barge-in interruption, and automatic exponential-backoff reconnect.
  */
 class GeminiLiveEngine(
     private val context: Context
 ) : VoiceEngine {
 
-    override val provider: VoiceProvider = VoiceProvider.GEMINI_LIVE
+    override val provider: VoiceProvider = VoiceProvider.GOOGLE_GEMINI
 
     private val client = OkHttpClient.Builder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -53,7 +51,7 @@ class GeminiLiveEngine(
     private val isSetupComplete = AtomicBoolean(false)
     private val isAssistantSpeaking = AtomicBoolean(false)
     private val isMuted = AtomicBoolean(false)
-    private val bargeInFrameCounter = AtomicInteger(0)
+    private val bargeInFrames = AtomicInteger(0)
     private val reconnectAttempts = AtomicInteger(0)
 
     override fun start(config: VoiceEngineConfig, callbacks: VoiceEngineCallbacks) {
@@ -61,27 +59,37 @@ class GeminiLiveEngine(
         this.activeConfig = config
         this.callbacks = callbacks
         this.isStopped.set(false)
-        this.reconnectAttempts.set(0)
         this.isSetupComplete.set(false)
         this.isAssistantSpeaking.set(false)
-        this.bargeInFrameCounter.set(0)
+        this.bargeInFrames.set(0)
+        this.reconnectAttempts.set(0)
 
         callbacks.onStateChanged(VoiceCallState.Connecting)
         connectWebSocket(config)
     }
 
+    private fun buildWebSocketUrl(config: VoiceEngineConfig): String {
+        val encodedKey = URLEncoder.encode(config.apiKey.trim(), "UTF-8")
+        if (config.apiMode == ApiMode.CUSTOM && config.customBaseUrl.isNotBlank()) {
+            val wsBase = config.customBaseUrl
+                .trim()
+                .trimEnd('/')
+                .replaceFirst(Regex("^https://"), "wss://")
+                .replaceFirst(Regex("^http://"), "ws://")
+            return "$wsBase/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encodedKey"
+        }
+        return "wss://generativelanguage.googleapis.com/ws/" +
+            "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encodedKey"
+    }
+
     private fun connectWebSocket(config: VoiceEngineConfig) {
         if (isStopped.get()) return
-        val encodedKey = URLEncoder.encode(config.apiKey.trim(), "UTF-8")
-        val url = "wss://generativelanguage.googleapis.com/ws/" +
-            "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encodedKey"
-
-        val request = Request.Builder().url(url).build()
+        val request = Request.Builder().url(buildWebSocketUrl(config)).build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (isStopped.get()) {
-                    webSocket.close(1000, "Session stopped")
+                    webSocket.close(1000, "Stopped")
                     return
                 }
                 reconnectAttempts.set(0)
@@ -102,46 +110,44 @@ class GeminiLiveEngine(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (isStopped.get()) return
-                Log.w(TAG, "Gemini WS closed code=$code reason=$reason")
-                val isAuthOrConfigError = code == 1007 || code == 1008 ||
+                val isAuthOrConfig = code == 1007 || code == 1008 ||
                     reason.contains("key", ignoreCase = true) ||
                     reason.contains("permission", ignoreCase = true) ||
                     reason.contains("model", ignoreCase = true)
-                if (isAuthOrConfigError) {
-                    val friendly = reason.ifBlank { "Invalid API key, model, or voice configuration." }
+                if (isAuthOrConfig) {
                     stopInternal(emitIdle = false)
-                    callbacks?.onStateChanged(VoiceCallState.Error(friendly, isAuthError = true))
+                    callbacks?.onStateChanged(
+                        VoiceCallState.Error(
+                            reason.ifBlank { "Invalid API key, model, or voice configuration." },
+                            isAuthError = true
+                        )
+                    )
                 } else {
-                    scheduleReconnect(reason.ifBlank { "Connection interrupted" })
+                    scheduleReconnect()
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (isStopped.get()) return
-                val httpCode = response?.code
-                Log.e(TAG, "Gemini WS failure http=$httpCode msg=${t.message}", t)
-                if (httpCode == 400 || httpCode == 401 || httpCode == 403 || httpCode == 404) {
-                    val message = when (httpCode) {
-                        401, 403 -> "Your Gemini API key was rejected. Check your key in Settings."
-                        404 -> "Selected model '${config.model}' was not found. Switch models in Settings."
-                        else -> "Gemini rejected the live session request (HTTP $httpCode)."
+                val code = response?.code
+                Log.e(TAG, "Gemini WS failure code=$code msg=${t.message}", t)
+                if (code == 400 || code == 401 || code == 403 || code == 404) {
+                    val message = when (code) {
+                        401, 403 -> "API key rejected. Update it in Settings."
+                        404 -> "Model '${config.model}' not found. Re-detect in Settings."
+                        else -> "Session rejected (HTTP $code)."
                     }
                     stopInternal(emitIdle = false)
                     callbacks?.onStateChanged(VoiceCallState.Error(message, isAuthError = true))
                 } else {
-                    scheduleReconnect(t.localizedMessage ?: "Network interrupted")
+                    scheduleReconnect()
                 }
             }
         })
     }
 
     private fun sendSetupPayload(ws: WebSocket, config: VoiceEngineConfig) {
-        val modelPath = if (config.model.startsWith("models/")) {
-            config.model
-        } else {
-            "models/${config.model}"
-        }
-
+        val modelPath = if (config.model.startsWith("models/")) config.model else "models/${config.model}"
         val setupJson = JSONObject().apply {
             put("setup", JSONObject().apply {
                 put("model", modelPath)
@@ -157,9 +163,7 @@ class GeminiLiveEngine(
                     })
                 })
                 put("systemInstruction", JSONObject().apply {
-                    put("parts", JSONArray().put(
-                        JSONObject().put("text", config.systemInstruction)
-                    ))
+                    put("parts", JSONArray().put(JSONObject().put("text", config.systemInstruction)))
                 })
                 put("inputAudioTranscription", JSONObject())
                 put("outputAudioTranscription", JSONObject())
@@ -170,21 +174,18 @@ class GeminiLiveEngine(
 
     private fun handleServerMessage(rawJson: String) {
         if (isStopped.get()) return
-        val root = try {
-            JSONObject(rawJson)
-        } catch (e: Exception) {
-            Log.w(TAG, "Malformed Gemini WS payload", e)
-            return
-        }
+        val root = try { JSONObject(rawJson) } catch (_: Exception) { return }
 
         if (root.has("error")) {
-            val errObj = root.optJSONObject("error")
-            val msg = errObj?.optString("message").orEmpty()
-                .ifBlank { "Gemini Live API returned an error." }
-            val code = errObj?.optInt("code", 0) ?: 0
-            val isAuth = code == 401 || code == 403 || code == 400
-            stopInternal(emitIdle = false)
-            callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = isAuth))
+            val err = root.optJSONObject("error")
+            val code = err?.optInt("code", 0) ?: 0
+            val msg = err?.optString("message").orEmpty().ifBlank { "Voice API error." }
+            if (code == 429 || code == 503) {
+                scheduleReconnect()
+            } else {
+                stopInternal(emitIdle = false)
+                callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = code in listOf(400, 401, 403)))
+            }
             return
         }
 
@@ -197,7 +198,7 @@ class GeminiLiveEngine(
         }
 
         if (root.has("goAway")) {
-            scheduleReconnect("Refreshing live session")
+            scheduleReconnect()
             return
         }
 
@@ -205,7 +206,7 @@ class GeminiLiveEngine(
 
         if (serverContent.optBoolean("interrupted", false)) {
             isAssistantSpeaking.set(false)
-            bargeInFrameCounter.set(0)
+            bargeInFrames.set(0)
             audioPipeline?.flushPlayback()
             callbacks?.onBargeIn()
             callbacks?.onStateChanged(VoiceCallState.Listening)
@@ -215,33 +216,25 @@ class GeminiLiveEngine(
         serverContent.optJSONObject("inputTranscription")
             ?.optString("text")
             ?.takeIf { it.isNotEmpty() }
-            ?.let { text ->
-                callbacks?.onUserTranscript(text, append = true, isFinal = false)
-            }
+            ?.let { callbacks?.onUserTranscript(it, append = true, isFinal = false) }
 
         serverContent.optJSONObject("outputTranscription")
             ?.optString("text")
             ?.takeIf { it.isNotEmpty() }
-            ?.let { text ->
-                callbacks?.onAssistantTranscript(text, append = true, isFinal = false)
-            }
+            ?.let { callbacks?.onAssistantTranscript(it, append = true, isFinal = false) }
 
-        val modelTurn = serverContent.optJSONObject("modelTurn")
-        val parts = modelTurn?.optJSONArray("parts")
+        val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts")
         if (parts != null) {
             for (i in 0 until parts.length()) {
-                val part = parts.optJSONObject(i) ?: continue
-                val inlineData = part.optJSONObject("inlineData")
-                if (inlineData != null) {
-                    val mime = inlineData.optString("mimeType")
-                    val b64 = inlineData.optString("data")
-                    if (mime.startsWith("audio/pcm") && b64.isNotEmpty()) {
-                        val pcmBytes = Base64.decode(b64, Base64.DEFAULT)
-                        if (isAssistantSpeaking.compareAndSet(false, true)) {
-                            callbacks?.onStateChanged(VoiceCallState.Speaking)
-                        }
-                        audioPipeline?.enqueuePlayback(pcmBytes)
+                val inlineData = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
+                val mime = inlineData.optString("mimeType")
+                val b64 = inlineData.optString("data")
+                if (mime.startsWith("audio/pcm") && b64.isNotEmpty()) {
+                    val pcmBytes = Base64.decode(b64, Base64.DEFAULT)
+                    if (isAssistantSpeaking.compareAndSet(false, true)) {
+                        callbacks?.onStateChanged(VoiceCallState.Speaking)
                     }
+                    audioPipeline?.enqueuePlayback(pcmBytes)
                 }
             }
         }
@@ -250,14 +243,13 @@ class GeminiLiveEngine(
             callbacks?.onUserTranscript("", append = false, isFinal = true)
             callbacks?.onAssistantTranscript("", append = false, isFinal = true)
             isAssistantSpeaking.set(false)
-            bargeInFrameCounter.set(0)
+            bargeInFrames.set(0)
             callbacks?.onStateChanged(VoiceCallState.Listening)
         }
     }
 
     private fun startAudioPipelineIfNeeded() {
         if (audioPipeline != null) return
-        val cfg = activeConfig ?: return
         val pipeline = AudioPipeline(
             context = context,
             inputSampleRate = 16000,
@@ -265,41 +257,37 @@ class GeminiLiveEngine(
             onMicChunk = { pcmBytes, rms ->
                 callbacks?.onInputAmplitude(rms)
                 if (pcmBytes.isEmpty()) {
-                    bargeInFrameCounter.set(0)
+                    bargeInFrames.set(0)
                     return@AudioPipeline
                 }
 
-                // Client-side zero-latency VAD barge-in detection
-                if (cfg.bargeInEnabled && isAssistantSpeaking.get() && !isMuted.get()) {
-                    if (rms >= cfg.vadSensitivity.rmsThreshold) {
-                        if (bargeInFrameCounter.incrementAndGet() >= cfg.vadSensitivity.bargeInFrames) {
-                            bargeInFrameCounter.set(0)
+                // Always-on automated VAD barge-in calibration
+                if (isAssistantSpeaking.get() && !isMuted.get()) {
+                    if (rms >= BARGE_IN_RMS_THRESHOLD) {
+                        if (bargeInFrames.incrementAndGet() >= BARGE_IN_FRAMES_REQUIRED) {
+                            bargeInFrames.set(0)
                             isAssistantSpeaking.set(false)
                             audioPipeline?.flushPlayback()
                             callbacks?.onBargeIn()
                             callbacks?.onStateChanged(VoiceCallState.Listening)
                         }
                     } else {
-                        bargeInFrameCounter.set(0)
+                        bargeInFrames.set(0)
                     }
                 } else {
-                    bargeInFrameCounter.set(0)
+                    bargeInFrames.set(0)
                 }
 
                 if (isSetupComplete.get() && !isStopped.get()) {
                     sendPcmChunk(pcmBytes)
                 }
             },
-            onOutputAmplitude = { rms ->
-                callbacks?.onOutputAmplitude(rms)
-            }
+            onOutputAmplitude = { rms -> callbacks?.onOutputAmplitude(rms) }
         )
         pipeline.setMuted(isMuted.get())
         if (!pipeline.start()) {
             stopInternal(emitIdle = false)
-            callbacks?.onStateChanged(
-                VoiceCallState.Error("Could not start microphone audio stream. Check mic permissions.")
-            )
+            callbacks?.onStateChanged(VoiceCallState.Error("Microphone unavailable. Check permission."))
             return
         }
         audioPipeline = pipeline
@@ -311,47 +299,32 @@ class GeminiLiveEngine(
         val msg = JSONObject().apply {
             put("realtimeInput", JSONObject().apply {
                 put("mediaChunks", JSONArray().put(
-                    JSONObject().apply {
-                        put("mimeType", "audio/pcm;rate=16000")
-                        put("data", b64)
-                    }
+                    JSONObject()
+                        .put("mimeType", "audio/pcm;rate=16000")
+                        .put("data", b64)
                 ))
             })
         }
         ws.send(msg.toString())
     }
 
-    private fun scheduleReconnect(reason: String) {
+    private fun scheduleReconnect() {
         val cfg = activeConfig ?: return
-        if (!cfg.autoReconnect || isStopped.get()) {
-            stopInternal(emitIdle = false)
-            callbacks?.onStateChanged(VoiceCallState.Error(reason))
-            return
-        }
+        if (isStopped.get()) return
         val attempt = reconnectAttempts.incrementAndGet()
         if (attempt > MAX_RECONNECT_ATTEMPTS) {
             stopInternal(emitIdle = false)
-            callbacks?.onStateChanged(
-                VoiceCallState.Error("Connection lost after $MAX_RECONNECT_ATTEMPTS attempts. Tap Start to retry.")
-            )
+            callbacks?.onStateChanged(VoiceCallState.Error("Connection lost. Tap to reconnect."))
             return
         }
         isSetupComplete.set(false)
         isAssistantSpeaking.set(false)
         audioPipeline?.flushPlayback()
-        callbacks?.onStateChanged(
-            VoiceCallState.Reconnecting(
-                attempt = attempt,
-                maxAttempts = MAX_RECONNECT_ATTEMPTS,
-                message = "Reconnecting ($attempt/$MAX_RECONNECT_ATTEMPTS)…"
-            )
-        )
+        callbacks?.onStateChanged(VoiceCallState.Reconnecting(attempt, MAX_RECONNECT_ATTEMPTS))
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(1200L * (1 shl (attempt - 1)))
-            if (!isStopped.get()) {
-                connectWebSocket(cfg)
-            }
+            if (!isStopped.get()) connectWebSocket(cfg)
         }
     }
 
@@ -360,9 +333,7 @@ class GeminiLiveEngine(
         audioPipeline?.setMuted(muted)
     }
 
-    override fun stop() {
-        stopInternal(emitIdle = true)
-    }
+    override fun stop() = stopInternal(emitIdle = true)
 
     private fun stopInternal(emitIdle: Boolean) {
         if (isStopped.getAndSet(true)) return
@@ -370,18 +341,14 @@ class GeminiLiveEngine(
         reconnectJob = null
         isSetupComplete.set(false)
         isAssistantSpeaking.set(false)
-        bargeInFrameCounter.set(0)
-        try {
-            webSocket?.close(1000, "User ended session")
-        } catch (_: Exception) {}
+        bargeInFrames.set(0)
+        try { webSocket?.close(1000, "Session ended") } catch (_: Exception) {}
         webSocket = null
         audioPipeline?.release()
         audioPipeline = null
         callbacks?.onInputAmplitude(0f)
         callbacks?.onOutputAmplitude(0f)
-        if (emitIdle) {
-            callbacks?.onStateChanged(VoiceCallState.Idle)
-        }
+        if (emitIdle) callbacks?.onStateChanged(VoiceCallState.Idle)
     }
 
     fun release() {
@@ -392,5 +359,7 @@ class GeminiLiveEngine(
     companion object {
         private const val TAG = "GeminiLiveEngine"
         private const val MAX_RECONNECT_ATTEMPTS = 3
+        private const val BARGE_IN_RMS_THRESHOLD = 0.055f
+        private const val BARGE_IN_FRAMES_REQUIRED = 4
     }
 }

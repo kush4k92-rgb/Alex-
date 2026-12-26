@@ -1,18 +1,21 @@
-package com.example.voiceengine
+package com.example.core.voices
 
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.util.Base64
 import android.util.Log
-import com.example.voiceprofiles.VoiceProfile
-import com.example.voiceprofiles.VoiceProvider
+import com.example.core.config.ApiMode
+import com.example.core.config.VoiceProvider
+import com.example.core.voice_engine.AudioPipeline
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,9 +38,8 @@ sealed interface PreviewState {
 }
 
 /**
- * Plays real API voice samples for all 10 voices in Voice Studio.
- * STRICTLY ZERO system TTS—calls Gemini TTS (`gemini-3.1-flash-tts-preview`) or
- * OpenAI Speech API (`gpt-4o-mini-tts`) directly and streams 24kHz PCM16 to AudioTrack.
+ * Fetches and plays real AI API voice samples for all 10 voices in Voice Studio.
+ * Zero system TTS fallback.
  */
 class VoicePreviewPlayer {
 
@@ -55,19 +57,20 @@ class VoicePreviewPlayer {
 
     fun preview(
         voice: VoiceProfile,
+        apiMode: ApiMode,
         provider: VoiceProvider,
+        customBaseUrl: String,
         apiKey: String
     ) {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
             _state.value = PreviewState.Error(
                 voice.id,
-                "Add your ${provider.shortName} API key in Settings to preview ${voice.name}."
+                "Add your ${provider.displayName} API key in Settings first."
             )
             return
         }
 
-        // Toggle off if tapping the currently active voice preview
         val current = _state.value
         if ((current is PreviewState.Loading && current.voiceId == voice.id) ||
             (current is PreviewState.Playing && current.voiceId == voice.id)
@@ -81,28 +84,47 @@ class VoicePreviewPlayer {
 
         previewJob = scope.launch {
             try {
-                val audioBytes = when (provider) {
-                    VoiceProvider.GEMINI_LIVE -> fetchGeminiPreviewPcm(voice, trimmedKey)
-                    VoiceProvider.OPENAI_REALTIME -> fetchOpenAiPreviewPcm(voice, trimmedKey)
+                val pcmBytes = when (provider) {
+                    VoiceProvider.GOOGLE_GEMINI -> fetchGeminiPreviewPcm(
+                        voice = voice,
+                        apiMode = apiMode,
+                        customBaseUrl = customBaseUrl,
+                        apiKey = trimmedKey
+                    )
+                    VoiceProvider.OPENAI -> fetchOpenAiPreviewPcm(
+                        voice = voice,
+                        apiMode = apiMode,
+                        customBaseUrl = customBaseUrl,
+                        apiKey = trimmedKey
+                    )
                 }
                 if (!isActive) return@launch
-                playPcm24k(voice.id, audioBytes)
+                playPcm24k(voice.id, pcmBytes)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Voice preview failed for ${voice.id} (${provider.id})", e)
+                Log.e(TAG, "Preview failed for ${voice.name}", e)
                 _state.value = PreviewState.Error(
                     voice.id,
-                    e.message ?: "Preview failed. Verify your API key and network."
+                    e.message ?: "Unable to play voice preview."
                 )
             }
         }
     }
 
-    private fun fetchGeminiPreviewPcm(voice: VoiceProfile, apiKey: String): ByteArray {
+    private fun fetchGeminiPreviewPcm(
+        voice: VoiceProfile,
+        apiMode: ApiMode,
+        customBaseUrl: String,
+        apiKey: String
+    ): ByteArray {
         val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/" +
-            "gemini-3.1-flash-tts-preview:generateContent?key=$encodedKey"
+        val base = if (apiMode == ApiMode.CUSTOM && customBaseUrl.isNotBlank()) {
+            customBaseUrl.trim().trimEnd('/')
+        } else {
+            "https://generativelanguage.googleapis.com"
+        }
+        val url = "$base/v1beta/models/gemini-3.1-flash-tts-preview:generateContent?key=$encodedKey"
 
         val bodyJson = JSONObject().apply {
             put("contents", JSONArray().put(
@@ -130,12 +152,11 @@ class VoicePreviewPlayer {
         client.newCall(request).execute().use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                val errMsg = parseGoogleErrorMessage(raw)
-                    ?: "Gemini TTS error (HTTP ${response.code}). Check your API key."
-                throw IllegalStateException(errMsg)
+                val msg = parseErrorMessage(raw) ?: "Preview failed (HTTP ${response.code})."
+                throw IllegalStateException(msg)
             }
-            val root = JSONObject(raw)
-            val dataB64 = root.optJSONArray("candidates")
+            val dataB64 = JSONObject(raw)
+                .optJSONArray("candidates")
                 ?.optJSONObject(0)
                 ?.optJSONObject("content")
                 ?.optJSONArray("parts")
@@ -143,26 +164,31 @@ class VoicePreviewPlayer {
                 ?.optJSONObject("inlineData")
                 ?.optString("data")
                 .orEmpty()
-            if (dataB64.isBlank()) {
-                throw IllegalStateException("Gemini returned empty audio for ${voice.name}.")
-            }
+            if (dataB64.isBlank()) throw IllegalStateException("API returned empty audio.")
             return stripWavHeaderIfPresent(Base64.decode(dataB64, Base64.DEFAULT))
         }
     }
 
-    private fun fetchOpenAiPreviewPcm(voice: VoiceProfile, apiKey: String): ByteArray {
+    private fun fetchOpenAiPreviewPcm(
+        voice: VoiceProfile,
+        apiMode: ApiMode,
+        customBaseUrl: String,
+        apiKey: String
+    ): ByteArray {
+        val base = if (apiMode == ApiMode.CUSTOM && customBaseUrl.isNotBlank()) {
+            customBaseUrl.trim().trimEnd('/')
+        } else {
+            "https://api.openai.com/v1"
+        }
         val bodyJson = JSONObject().apply {
             put("model", "gpt-4o-mini-tts")
             put("voice", voice.openAiVoiceId)
             put("input", voice.previewText)
             put("response_format", "pcm")
-            put(
-                "instructions",
-                "Speak as a seasoned ${voice.archetype} with 22 years of experience. Tone: ${voice.toneTag}. Natural, warm, calm executive cadence."
-            )
+            put("instructions", "Speak naturally with calm confidence and mature warmth.")
         }
         val request = Request.Builder()
-            .url("https://api.openai.com/v1/audio/speech")
+            .url("$base/audio/speech")
             .addHeader("Authorization", "Bearer $apiKey")
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
@@ -170,13 +196,12 @@ class VoicePreviewPlayer {
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 val raw = response.body?.string().orEmpty()
-                val errMsg = parseOpenAiErrorMessage(raw)
-                    ?: "OpenAI Speech error (HTTP ${response.code}). Check your API key."
-                throw IllegalStateException(errMsg)
+                val msg = parseErrorMessage(raw) ?: "Preview failed (HTTP ${response.code})."
+                throw IllegalStateException(msg)
             }
             val bytes = response.body?.bytes()
             if (bytes == null || bytes.isEmpty()) {
-                throw IllegalStateException("OpenAI returned empty audio for ${voice.name}.")
+                throw IllegalStateException("API returned empty audio.")
             }
             return bytes
         }
@@ -212,20 +237,16 @@ class VoicePreviewPlayer {
             track.play()
             val chunkSize = 2400
             var offset = 0
-            while (offset < pcmBytes.size && kotlinx.coroutines.currentCoroutineContext().isActive) {
+            while (offset < pcmBytes.size && currentCoroutineContext().isActive) {
                 val end = minOf(offset + chunkSize, pcmBytes.size)
                 val len = end - offset
-                val rms = AudioPipeline.computeNormalizedRms(
-                    pcmBytes.copyOfRange(offset, end),
-                    len
-                )
+                val rms = AudioPipeline.computeNormalizedRms(pcmBytes.copyOfRange(offset, end), len)
                 _state.value = PreviewState.Playing(voiceId, rms)
                 val written = track.write(pcmBytes, offset, len)
                 if (written <= 0) break
                 offset += written
             }
-            // Wait briefly for hardware buffer tail to finish gracefully
-            kotlinx.coroutines.delay(180)
+            delay(180)
         } finally {
             try {
                 if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
@@ -235,9 +256,7 @@ class VoicePreviewPlayer {
                 }
                 track.release()
             } catch (_: Exception) {}
-            if (activeTrack === track) {
-                activeTrack = null
-            }
+            if (activeTrack === track) activeTrack = null
             if (_state.value is PreviewState.Playing &&
                 (_state.value as PreviewState.Playing).voiceId == voiceId
             ) {
@@ -258,13 +277,7 @@ class VoicePreviewPlayer {
         return bytes
     }
 
-    private fun parseGoogleErrorMessage(json: String): String? = try {
-        JSONObject(json).optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
-    } catch (_: Exception) {
-        null
-    }
-
-    private fun parseOpenAiErrorMessage(json: String): String? = try {
+    private fun parseErrorMessage(json: String): String? = try {
         JSONObject(json).optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
     } catch (_: Exception) {
         null
