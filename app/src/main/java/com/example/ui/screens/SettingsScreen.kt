@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,11 +50,12 @@ import com.example.ui.theme.SlateSurface
 /**
  * Top-level Settings screen.
  * Clean, modular scrollable container designed so future sections (Memory, License/Plan, About)
- * can be added cleanly below AI Hub without refactoring navigation or card styling.
+ * can be added cleanly below AI Hub and Custom App without refactoring navigation or card styling.
  */
 @Composable
 fun SettingsScreen(
     onOpenAiHub: () -> Unit,
+    onOpenCustomApp: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -106,6 +108,13 @@ fun SettingsScreen(
                 subtitle = stringResource(R.string.settings_ai_hub_subtitle),
                 onClick = onOpenAiHub,
                 testTag = "settings_ai_hub_card"
+            )
+            SettingsNavigationCard(
+                icon = Icons.Rounded.Tune,
+                title = stringResource(R.string.custom_app_title),
+                subtitle = stringResource(R.string.settings_custom_app_subtitle),
+                onClick = onOpenCustomApp,
+                testTag = "settings_custom_app_card"
             )
             // Future modular sections (e.g., Memory, License/Plan, About) plug in right here.
         }

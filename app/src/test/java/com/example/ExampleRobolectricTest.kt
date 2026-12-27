@@ -9,6 +9,10 @@ import com.example.core.config.ApiMode
 import com.example.core.config.CustomApiProtocol
 import com.example.core.config.ProviderRouter
 import com.example.core.config.SavedProviderProfile
+import com.example.core.phone_control.PermissionManager
+import com.example.core.phone_control.PhoneControlEngine
+import com.example.core.phone_control.PlannedStepAction
+import com.example.core.phone_control.VesperAccessibilityService
 import com.example.core.sessions.SessionMessage
 import com.example.core.sessions.SessionRecord
 import com.example.core.sessions.SessionRepository
@@ -150,5 +154,30 @@ class ExampleRobolectricTest {
 
     repo.restoreSessions(deleted)
     assertEquals(listOf("s1", "s2"), repo.sessions.value.map { it.id })
+  }
+
+  @Test
+  fun `phoneControlEngine parses planned json actions and loads 15 permissions`() {
+    val tap = PhoneControlEngine.parsePlannedActionJson("""{"action":"tap","query":"Search","reason":"Open search"}""")
+    assertTrue(tap is PlannedStepAction.Tap)
+    assertEquals("Search", (tap as PlannedStepAction.Tap).query)
+
+    val type = PhoneControlEngine.parsePlannedActionJson("""{"action":"type","text":"lo-fi music"}""")
+    assertTrue(type is PlannedStepAction.Type)
+    assertEquals("lo-fi music", (type as PlannedStepAction.Type).text)
+
+    val scroll = PhoneControlEngine.parsePlannedActionJson("""{"action":"scroll","direction":"up"}""")
+    assertTrue(scroll is PlannedStepAction.Scroll)
+    assertEquals(VesperAccessibilityService.ScrollDirection.UP, (scroll as PlannedStepAction.Scroll).direction)
+
+    val done = PhoneControlEngine.parsePlannedActionJson("""{"action":"done","summary":"Playing lo-fi music."}""")
+    assertTrue(done is PlannedStepAction.Done)
+    assertEquals("Playing lo-fi music.", (done as PlannedStepAction.Done).summary)
+
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val summary = PermissionManager.loadSummary(context)
+    assertEquals(15, summary.totalCount)
+    assertEquals(7, summary.coreItems.size)
+    assertEquals(8, summary.runtimeItems.size)
   }
 }

@@ -94,11 +94,37 @@
     <string name="studio_male">Male</string>
     <string name="studio_female">Female</string>
 
+    <!-- Custom App & Permissions -->
+    <string name="custom_app_title">Custom App</string>
+    <string name="settings_custom_app_subtitle">Phone &amp; App Control</string>
+    <string name="permissions_title">Permissions</string>
+    <string name="permissions_summary_format">Control Status: %1$d / %2$d Active</string>
+    <string name="permissions_counter_format">%1$d / %2$d Granted</string>
+    <string name="permissions_grant_standard">Grant Standard Permissions</string>
+    <string name="permissions_section_core">Core Control Permissions</string>
+    <string name="permissions_section_runtime">Direct Action &amp; Hardware</string>
+    <string name="permissions_status_granted">Granted</string>
+    <string name="permissions_status_off">Off</string>
+    <string name="permissions_status_allow">Allow</string>
+    <string name="permissions_restricted_tip">If restricted, tap App Info → ⋮ (top-right) → Allow restricted settings.</string>
+    <string name="permissions_open_app_info">Open App Info</string>
+    <string name="permissions_open_shortcut">Open Permissions</string>
+    <string name="accessibility_service_label">VESPER Phone Control</string>
+    <string name="accessibility_service_description">Allows VESPER to read screen content, tap, swipe, scroll, and type inside apps when you ask it to automate a task.</string>
+    <string name="notification_service_label">VESPER Notification Access</string>
+    <string name="overlay_stop_button">STOP</string>
+    <string name="overlay_confirm_title">Confirm Action</string>
+    <string name="overlay_action_allow">Allow</string>
+    <string name="overlay_action_cancel">Cancel</string>
+    <string name="overlay_channel_name">VESPER Phone Control</string>
+    <string name="overlay_notification_title">VESPER Control Active</string>
+
     <!-- Content Descriptions -->
     <string name="cd_back">Back</string>
     <string name="cd_open_menu">Open menu</string>
     <string name="cd_open_settings">Open Settings</string>
     <string name="cd_ai_hub">Open AI Hub</string>
+    <string name="cd_custom_app">Open Custom App</string>
     <string name="cd_voice_orb">Live voice orb</string>
     <string name="cd_mute">Toggle mute</string>
     <string name="cd_end_call">End voice session</string>
@@ -124,5 +150,6 @@
     <string name="cd_delete_chat">Delete chat</string>
     <string name="cd_bulk_select">Select chats to delete</string>
     <string name="cd_toggle_recent">Toggle recent chats</string>
+    <string name="cd_dismiss">Dismiss</string>
     <string name="cd_close">Close</string>
 </resources>

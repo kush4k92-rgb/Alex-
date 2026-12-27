@@ -27,6 +27,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import com.example.ui.VesperScreen
 import com.example.ui.VesperViewModel
 import com.example.ui.components.MenuDrawer
@@ -34,10 +40,16 @@ import com.example.ui.screens.ActiveVoiceScreen
 import com.example.ui.screens.AiHubScreen
 import com.example.ui.screens.AiProviderScreen
 import com.example.ui.screens.ChatView
+import com.example.ui.screens.CustomAppScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.PermissionsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.VoiceStudioScreen
+import com.example.ui.theme.CoolGrey
+import com.example.ui.theme.CrispWhite
 import com.example.ui.theme.NavyBackground
+import com.example.ui.theme.NeonCyan
+import com.example.ui.theme.SlateSurface
 import com.example.ui.theme.VesperTheme
 
 class MainActivity : ComponentActivity() {
@@ -102,6 +114,9 @@ private fun VesperApp(viewModel: VesperViewModel) {
     val cooldownSeconds by viewModel.cooldownSecondsByProvider.collectAsStateWithLifecycle()
     val chatFailoverNotice by viewModel.chatFailoverNotice.collectAsStateWithLifecycle()
     val voiceFailoverNotice by viewModel.voiceFailoverNotice.collectAsStateWithLifecycle()
+    val permissionsSummary by viewModel.permissionsSummary.collectAsStateWithLifecycle()
+    val showPermissionsShortcut by viewModel.showPermissionsShortcut.collectAsStateWithLifecycle()
+    val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -177,7 +192,9 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onStartVoice = requestVoiceStart,
                     onSendMessage = viewModel::sendMessage,
                     onRetryMessage = viewModel::retryLastMessage,
-                    failoverNotice = chatFailoverNotice
+                    failoverNotice = chatFailoverNotice,
+                    showPermissionsShortcut = showPermissionsShortcut,
+                    onOpenPermissions = viewModel::openPermissions
                 )
 
                 VesperScreen.ActiveVoice -> ActiveVoiceScreen(
@@ -198,6 +215,19 @@ private fun VesperApp(viewModel: VesperViewModel) {
 
                 VesperScreen.Settings -> SettingsScreen(
                     onOpenAiHub = viewModel::openAiHub,
+                    onOpenCustomApp = viewModel::openCustomApp,
+                    onBack = viewModel::navigateBack
+                )
+
+                VesperScreen.CustomApp -> CustomAppScreen(
+                    permissionsSummary = permissionsSummary,
+                    onOpenPermissions = viewModel::openPermissions,
+                    onBack = viewModel::navigateBack
+                )
+
+                VesperScreen.Permissions -> PermissionsScreen(
+                    summary = permissionsSummary,
+                    onRefresh = viewModel::refreshPermissions,
                     onBack = viewModel::navigateBack
                 )
 
@@ -256,5 +286,48 @@ private fun VesperApp(viewModel: VesperViewModel) {
             onDeleteSessions = viewModel::deleteSessions,
             onUndoDeleteSessions = viewModel::undoDeleteSessions
         )
+
+        pendingConfirmation?.let { confirm ->
+            AlertDialog(
+                onDismissRequest = { viewModel.resolveConfirmation(false) },
+                containerColor = SlateSurface,
+                title = {
+                    Text(
+                        text = confirm.title,
+                        color = CrispWhite,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                text = {
+                    Text(
+                        text = confirm.detail,
+                        color = CoolGrey
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { viewModel.resolveConfirmation(true) },
+                        modifier = Modifier.testTag("safety_confirm_allow_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.overlay_action_allow),
+                            color = NeonCyan,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { viewModel.resolveConfirmation(false) },
+                        modifier = Modifier.testTag("safety_confirm_cancel_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.overlay_action_cancel),
+                            color = CoolGrey
+                        )
+                    }
+                }
+            )
+        }
     }
 }

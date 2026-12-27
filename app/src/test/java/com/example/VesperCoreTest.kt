@@ -8,6 +8,12 @@ import com.example.core.config.ProviderRouter
 import com.example.core.config.SavedProviderProfile
 import com.example.core.config.VoiceProvider
 import com.example.core.personas.PersonaManager
+import com.example.core.phone_control.PermissionCategory
+import com.example.core.phone_control.PermissionId
+import com.example.core.phone_control.PermissionItemState
+import com.example.core.phone_control.PermissionManager
+import com.example.core.phone_control.PhoneControlEngine
+import com.example.core.phone_control.PhoneControlTools
 import com.example.core.sessions.SessionRecord
 import com.example.core.voice_engine.AudioPipeline
 import com.example.core.voices.VoiceGender
@@ -357,5 +363,41 @@ class VesperCoreTest {
         assertTrue(ProviderRouter.isFailoverError(ProviderHttpException(503, "busy")))
         assertTrue(ProviderRouter.isFailoverError(ProviderHttpException(401, "invalid key")))
         assertTrue(ProviderRouter.isFailoverError(SocketTimeoutException("timeout")))
+    }
+
+    @Test
+    fun phoneControlSafetyGateAndFuzzyAppMatchingWork() {
+        // Safety confirmation must catch sensitive actions and payment screens
+        assertTrue(PhoneControlEngine.requiresConfirmation("Tap Send message to Rahul"))
+        assertTrue(PhoneControlEngine.requiresConfirmation("Tap Pay Now"))
+        assertTrue(PhoneControlEngine.requiresConfirmation("Delete all chats"))
+        assertTrue(PhoneControlEngine.requiresConfirmation("Confirm", """{"nodes":[{"text":"Enter UPI PIN"}]}"""))
+        assertFalse(PhoneControlEngine.requiresConfirmation("Tap Search box", """{"nodes":[{"text":"YouTube"}]}"""))
+
+        // Multi-step parser
+        val parsed = PhoneControlEngine.parseOpenAndAct("Open YouTube and search lo-fi music")
+        assertEquals("YouTube" to "In YouTube: search lo-fi music", parsed)
+
+        // Fuzzy app matching
+        val apps = listOf(
+            PhoneControlTools.AppCandidate("WhatsApp", "com.whatsapp"),
+            PhoneControlTools.AppCandidate("YouTube", "com.google.android.youtube"),
+            PhoneControlTools.AppCandidate("Spotify", "com.spotify.music")
+        )
+        assertEquals("com.whatsapp", PhoneControlTools.matchAppCandidate("whats", apps)?.packageName)
+        assertEquals("com.google.android.youtube", PhoneControlTools.matchAppCandidate("youtube", apps)?.packageName)
+        assertEquals("com.spotify.music", PhoneControlTools.matchAppCandidate("spotify", apps)?.packageName)
+
+        // Permissions summary counters & restricted settings banner flag
+        val summary = PermissionManager.summarize(
+            listOf(
+                PermissionItemState(PermissionId.ACCESSIBILITY, "Accessibility", "desc", PermissionCategory.CORE_SPECIAL, false),
+                PermissionItemState(PermissionId.OVERLAY, "Overlay", "desc", PermissionCategory.CORE_SPECIAL, true),
+                PermissionItemState(PermissionId.MICROPHONE, "Mic", "desc", PermissionCategory.RUNTIME, true)
+            )
+        )
+        assertEquals(2, summary.grantedCount)
+        assertEquals(3, summary.totalCount)
+        assertTrue(summary.needsRestrictedSettingsTip)
     }
 }

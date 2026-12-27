@@ -84,6 +84,8 @@ fun ChatView(
     onSendMessage: () -> Unit,
     onRetryMessage: () -> Unit = {},
     failoverNotice: String? = null,
+    showPermissionsShortcut: Boolean = false,
+    onOpenPermissions: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -129,6 +131,30 @@ fun ChatView(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                             )
                         }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = showPermissionsShortcut) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        onClick = onOpenPermissions,
+                        shape = RoundedCornerShape(999.dp),
+                        color = SlateSurfaceAlt,
+                        border = BorderStroke(1.dp, CyanGlowBorder),
+                        modifier = Modifier.testTag("chat_open_permissions_shortcut")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.permissions_open_shortcut),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = NeonCyan,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                        )
                     }
                 }
             }

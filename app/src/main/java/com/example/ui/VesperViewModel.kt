@@ -22,6 +22,11 @@ import com.example.core.config.ProviderRouter
 import com.example.core.config.SavedProviderProfile
 import com.example.core.config.VoiceProvider
 import com.example.core.personas.PersonaManager
+import com.example.core.phone_control.PendingConfirmation
+import com.example.core.phone_control.PermissionManager
+import com.example.core.phone_control.PermissionsSummary
+import com.example.core.phone_control.PhoneControlEngine
+import com.example.core.phone_control.VesperControlOverlayService
 import com.example.core.sessions.SessionMessage
 import com.example.core.sessions.SessionRecord
 import com.example.core.sessions.SessionRepository
@@ -53,6 +58,8 @@ sealed interface VesperScreen {
     data object AiHub : VesperScreen
     data object AiProvider : VesperScreen
     data object VoiceStudio : VesperScreen
+    data object CustomApp : VesperScreen
+    data object Permissions : VesperScreen
 }
 
 class VesperViewModel(application: Application) : AndroidViewModel(application) {
@@ -62,6 +69,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     val sessionRepository = SessionRepository(appContext)
     val providerRouter = ProviderRouter()
     private val chatEngine = ChatEngine()
+    val phoneControlEngine = PhoneControlEngine(appContext, chatEngine)
     val voiceController = VoiceSessionController(
         context = appContext,
         configRepository = configRepository,
@@ -130,8 +138,17 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     private val _cooldownSecondsByProvider = MutableStateFlow<Map<String, Int>>(emptyMap())
     val cooldownSecondsByProvider: StateFlow<Map<String, Int>> = _cooldownSecondsByProvider.asStateFlow()
 
+    private val _permissionsSummary = MutableStateFlow(PermissionManager.loadSummary(appContext))
+    val permissionsSummary: StateFlow<PermissionsSummary> = _permissionsSummary.asStateFlow()
+
+    private val _showPermissionsShortcut = MutableStateFlow(false)
+    val showPermissionsShortcut: StateFlow<Boolean> = _showPermissionsShortcut.asStateFlow()
+
+    val pendingConfirmation: StateFlow<PendingConfirmation?> = VesperControlOverlayService.inAppConfirmation
+
     private var lastDeletedProvider: Pair<SavedProviderProfile, String>? = null
     private var lastDeletedSessions: List<SessionRecord> = emptyList()
+    private var lastHandledVoicePrompt: String = ""
     private var chatJob: Job? = null
     private var noticeDismissJob: Job? = null
     private var lastSentAttachment: ChatAttachment? = null
@@ -143,7 +160,46 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                 delay(1_000L)
             }
         }
+        viewModelScope.launch {
+            voiceController.transcript.collect { entries ->
+                val lastFinalUser = entries.lastOrNull { it.role == TranscriptRole.USER && !it.isPartial }
+                    ?: return@collect
+                val text = lastFinalUser.text.trim()
+                if (text.length < 4 || text == lastHandledVoicePrompt) return@collect
+                lastHandledVoicePrompt = text
+                val candidates = providerRouter.buildChatCandidates(config.value.savedProviders)
+                val outcome = phoneControlEngine.tryHandleCommand(
+                    userPrompt = text,
+                    router = providerRouter,
+                    candidates = candidates,
+                    resolveApiKey = ::resolveProviderApiKey
+                )
+                if (outcome.handled) {
+                    _showPermissionsShortcut.value = outcome.needsPermissionsShortcut
+                    showChatFailoverNotice(outcome.responseText.take(90))
+                }
+            }
+        }
     }
+
+    fun refreshPermissions() {
+        _permissionsSummary.value = PermissionManager.loadSummary(appContext)
+    }
+
+    fun resolveConfirmation(allowed: Boolean) {
+        VesperControlOverlayService.resolvePendingConfirmation(allowed)
+    }
+
+    private fun resolveProviderApiKey(profile: SavedProviderProfile): String =
+        if (profile.id == "legacy") {
+            if (profile.apiMode == ApiMode.CUSTOM) configRepository.getCustomApiKey()
+            else configRepository.getDirectApiKey(profile.directProvider)
+        } else {
+            configRepository.getSavedProviderApiKey(profile.id).ifBlank {
+                if (profile.apiMode == ApiMode.DIRECT) configRepository.getDirectApiKey(profile.directProvider)
+                else configRepository.getCustomApiKey()
+            }
+        }
 
     fun setMenuOpen(open: Boolean) {
         _isMenuOpen.value = open
@@ -201,7 +257,9 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         if (current != VesperScreen.Settings &&
             current != VesperScreen.AiHub &&
             current != VesperScreen.AiProvider &&
-            current != VesperScreen.VoiceStudio
+            current != VesperScreen.VoiceStudio &&
+            current != VesperScreen.CustomApp &&
+            current != VesperScreen.Permissions
         ) {
             returnScreenBeforeSettings = current
         }
@@ -215,6 +273,23 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         _currentScreen.value = VesperScreen.AiHub
     }
 
+    fun openCustomApp() {
+        _isMenuOpen.value = false
+        refreshPermissions()
+        _currentScreen.value = VesperScreen.CustomApp
+    }
+
+    fun openPermissions() {
+        _isMenuOpen.value = false
+        val current = _currentScreen.value
+        if (current != VesperScreen.CustomApp && current != VesperScreen.Permissions && current != VesperScreen.Settings) {
+            returnScreenBeforeSettings = current
+        }
+        refreshPermissions()
+        _showPermissionsShortcut.value = false
+        _currentScreen.value = VesperScreen.Permissions
+    }
+
     fun openAiProvider() {
         _providerStatusMessage.value = null
         _currentScreen.value = VesperScreen.AiProvider
@@ -226,6 +301,13 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
 
     fun navigateBack() {
         when (_currentScreen.value) {
+            VesperScreen.Permissions -> {
+                refreshPermissions()
+                _currentScreen.value = VesperScreen.CustomApp
+            }
+            VesperScreen.CustomApp -> {
+                _currentScreen.value = VesperScreen.Settings
+            }
             VesperScreen.AiProvider -> {
                 _editingProfile.value = null
                 _editingApiKey.value = ""
@@ -431,8 +513,62 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         val historySnapshot = _messages.value + userMsg
         _messages.update { it + userMsg + placeholderMsg }
         _isChatStreaming.value = true
+        _showPermissionsShortcut.value = false
         _currentScreen.value = VesperScreen.Chat
 
+        // Try direct or multi-step phone/app control command first when there is no attachment
+        chatJob?.cancel()
+        if (attachment == null && text.isNotBlank()) {
+            chatJob = viewModelScope.launch {
+                val controlOutcome = phoneControlEngine.tryHandleCommand(
+                    userPrompt = text,
+                    router = providerRouter,
+                    candidates = candidates,
+                    resolveApiKey = ::resolveProviderApiKey
+                )
+                if (controlOutcome.handled) {
+                    _showPermissionsShortcut.value = controlOutcome.needsPermissionsShortcut
+                    _messages.update { list ->
+                        list.map {
+                            if (it.id == assistantMsgId) it.copy(
+                                text = controlOutcome.responseText,
+                                isStreaming = false
+                            ) else it
+                        }
+                    }
+                    persistCurrentThread()
+                    _isChatStreaming.value = false
+                    return@launch
+                }
+
+                // Not a phone control command -> continue normal AI chat streaming
+                streamNormalChatReply(
+                    activeCandidates = activeCandidates,
+                    historySnapshot = historySnapshot,
+                    attachment = null,
+                    assistantMsgId = assistantMsgId
+                )
+            }
+            return
+        }
+
+        chatJob = viewModelScope.launch {
+            streamNormalChatReply(
+                activeCandidates = activeCandidates,
+                historySnapshot = historySnapshot,
+                attachment = attachment,
+                assistantMsgId = assistantMsgId
+            )
+        }
+    }
+
+    private suspend fun streamNormalChatReply(
+        activeCandidates: List<SavedProviderProfile>,
+        historySnapshot: List<ChatMessage>,
+        attachment: ChatAttachment?,
+        assistantMsgId: String
+    ) {
+        val cfg = config.value
         val primaryProfile = activeCandidates.first()
         val voice = VoiceRegistry.findById(cfg.selectedVoiceId)
         val persona = PersonaManager.findById(primaryProfile.personaId)
@@ -441,85 +577,71 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             voice = voice,
             isVoiceMode = false
         )
-
         val totalTimeoutMs = (activeCandidates.size.coerceAtLeast(1) * 45_000L).coerceAtMost(120_000L)
 
-        chatJob?.cancel()
-        chatJob = viewModelScope.launch {
-            val buffer = StringBuilder()
-            try {
-                withTimeout(totalTimeoutMs) {
-                    chatEngine.streamWithFailover(
-                        router = providerRouter,
-                        candidates = activeCandidates,
-                        resolveApiKey = { profile ->
-                            if (profile.id == "legacy") {
-                                if (profile.apiMode == ApiMode.CUSTOM) configRepository.getCustomApiKey()
-                                else configRepository.getDirectApiKey(profile.directProvider)
-                            } else {
-                                configRepository.getSavedProviderApiKey(profile.id).ifBlank {
-                                    if (profile.apiMode == ApiMode.DIRECT) configRepository.getDirectApiKey(profile.directProvider)
-                                    else configRepository.getCustomApiKey()
-                                }
-                            }
-                        },
-                        systemInstruction = systemInstruction,
-                        history = historySnapshot,
-                        attachment = attachment,
-                        onProviderSwitched = { switchedProfile, isFailover ->
-                            if (isFailover) {
-                                showChatFailoverNotice(ProviderRouter.failoverLabel(switchedProfile))
-                                _cooldownSecondsByProvider.value = providerRouter.activeCooldownsSnapshot()
-                            }
+        val buffer = StringBuilder()
+        try {
+            withTimeout(totalTimeoutMs) {
+                chatEngine.streamWithFailover(
+                    router = providerRouter,
+                    candidates = activeCandidates,
+                    resolveApiKey = ::resolveProviderApiKey,
+                    systemInstruction = systemInstruction,
+                    history = historySnapshot,
+                    attachment = attachment,
+                    onProviderSwitched = { switchedProfile, isFailover ->
+                        if (isFailover) {
+                            showChatFailoverNotice(ProviderRouter.failoverLabel(switchedProfile))
+                            _cooldownSecondsByProvider.value = providerRouter.activeCooldownsSnapshot()
                         }
-                    ).collect { delta ->
-                        buffer.append(delta)
-                        val currentText = buffer.toString()
-                        _messages.update { list ->
-                            list.map {
-                                if (it.id == assistantMsgId) it.copy(text = currentText, isStreaming = true)
-                                else it
-                            }
+                    }
+                ).collect { delta ->
+                    buffer.append(delta)
+                    val currentText = buffer.toString()
+                    _messages.update { list ->
+                        list.map {
+                            if (it.id == assistantMsgId) it.copy(text = currentText, isStreaming = true)
+                            else it
                         }
                     }
                 }
-
-                val finalText = buffer.toString().trim().ifEmpty { "No response received." }
-                _messages.update { list ->
-                    list.map {
-                        if (it.id == assistantMsgId) it.copy(text = finalText, isStreaming = false)
-                        else it
-                    }
-                }
-                persistCurrentThread()
-            } catch (_: TimeoutCancellationException) {
-                chatEngine.cancelActive()
-                _messages.update { list ->
-                    list.map {
-                        if (it.id == assistantMsgId) it.copy(
-                            text = "Request timed out across active providers. Tap Retry to try again.",
-                            isStreaming = false,
-                            isError = true
-                        ) else it
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Unable to reach AI provider."
-                _messages.update { list ->
-                    list.map {
-                        if (it.id == assistantMsgId) it.copy(
-                            text = msg,
-                            isStreaming = false,
-                            isError = true
-                        ) else it
-                    }
-                }
-            } finally {
-                _cooldownSecondsByProvider.value = providerRouter.activeCooldownsSnapshot()
-                _isChatStreaming.value = false
             }
+
+            val finalText = buffer.toString().trim().ifEmpty { "No response received." }
+            _messages.update { list ->
+                list.map {
+                    if (it.id == assistantMsgId) it.copy(text = finalText, isStreaming = false)
+                    else it
+                }
+            }
+            persistCurrentThread()
+        } catch (_: TimeoutCancellationException) {
+            chatEngine.cancelActive()
+            _messages.update { list ->
+                list.map {
+                    if (it.id == assistantMsgId) it.copy(
+                        text = "Request timed out across active providers. Tap Retry to try again.",
+                        isStreaming = false,
+                        isError = true
+                    ) else it
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: "Unable to reach AI provider."
+            _messages.update { list ->
+                list.map {
+                    if (it.id == assistantMsgId) it.copy(
+                        text = msg,
+                        isStreaming = false,
+                        isError = true
+                    ) else it
+                }
+            }
+        } finally {
+            _cooldownSecondsByProvider.value = providerRouter.activeCooldownsSnapshot()
+            _isChatStreaming.value = false
         }
     }
 
@@ -912,6 +1034,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         cancelChatStreaming()
+        phoneControlEngine.stopCurrentTask()
         noticeDismissJob?.cancel()
         voiceController.release()
     }
