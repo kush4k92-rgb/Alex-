@@ -21,6 +21,10 @@
     <string name="voice_sheet_title">Volume &amp; Speed</string>
     <string name="voice_output_volume">Output Volume</string>
     <string name="voice_speech_speed">Speech Speed</string>
+    <string name="voice_fgs_channel_name">VESPER Live Voice</string>
+    <string name="voice_fgs_title">VESPER Live Voice</string>
+    <string name="voice_fgs_end_call">End Call</string>
+    <string name="voice_fgs_paused">Paused for Confirmation</string>
 
     <!-- Slide-Out Menu Drawer -->
     <string name="drawer_new_chat">New Chat</string>

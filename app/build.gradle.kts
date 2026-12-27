@@ -9,11 +9,11 @@ plugins {
 }
 
 android {
-  namespace = "com.example"
+  namespace = "com.vesper.assistant"
   compileSdk { version = release(37) { minorApiLevel = 0 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.vespervoice.krmpxq"
+    applicationId = "com.vesper.assistant"
     minSdk = 24
     targetSdk = 37
     versionCode = 1

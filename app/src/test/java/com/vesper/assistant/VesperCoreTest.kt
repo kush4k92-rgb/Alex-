@@ -1,0 +1,419 @@
+package com.vesper.assistant
+
+import com.vesper.assistant.core.config.ApiMode
+import com.vesper.assistant.core.config.AppConfig
+import com.vesper.assistant.core.config.CustomApiProtocol
+import com.vesper.assistant.core.config.ProviderHttpException
+import com.vesper.assistant.core.config.ProviderRouter
+import com.vesper.assistant.core.config.SavedProviderProfile
+import com.vesper.assistant.core.config.VoiceProvider
+import com.vesper.assistant.core.personas.PersonaManager
+import com.vesper.assistant.core.phone_control.ConnectivityCommand
+import com.vesper.assistant.core.phone_control.ConnectivityTarget
+import com.vesper.assistant.core.phone_control.PermissionCategory
+import com.vesper.assistant.core.phone_control.PermissionId
+import com.vesper.assistant.core.phone_control.PermissionItemState
+import com.vesper.assistant.core.phone_control.PermissionManager
+import com.vesper.assistant.core.phone_control.PhoneControlEngine
+import com.vesper.assistant.core.phone_control.PhoneControlTools
+import com.vesper.assistant.core.sessions.SessionRecord
+import com.vesper.assistant.core.voice_engine.AudioPipeline
+import com.vesper.assistant.core.voices.VoiceGender
+import com.vesper.assistant.core.voices.VoiceRegistry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.SocketTimeoutException
+import java.util.TimeZone
+
+class VesperCoreTest {
+
+    @Test
+    fun voiceRegistryMatchesExactTenVoicesSplitFiveMaleFiveFemale() {
+        val voices = VoiceRegistry.voices
+        assertEquals(10, voices.size)
+        assertEquals(
+            listOf("Marcus", "Julian", "Arthur", "David", "Lucas"),
+            VoiceRegistry.maleVoices.map { it.name }
+        )
+        assertEquals(
+            listOf("Elena", "Sophia", "Clara", "Maya", "Evelyn"),
+            VoiceRegistry.femaleVoices.map { it.name }
+        )
+        assertEquals(5, voices.count { it.gender == VoiceGender.MALE })
+        assertEquals(5, voices.count { it.gender == VoiceGender.FEMALE })
+        assertEquals(10, voices.map { it.geminiVoiceId }.toSet().size)
+        assertEquals(10, voices.map { it.openAiVoiceId }.toSet().size)
+        voices.forEach { v ->
+            assertTrue(v.providerVoiceId(VoiceProvider.GOOGLE_GEMINI).isNotBlank())
+            assertTrue(v.providerVoiceId(VoiceProvider.OPENAI).isNotBlank())
+            assertTrue(v.previewText.isNotBlank())
+        }
+    }
+
+    @Test
+    fun appConfigAutoRoutesVoiceAndChatModelsSafely() {
+        val liveConfig = AppConfig(
+            provider = VoiceProvider.GOOGLE_GEMINI,
+            selectedModelsByProvider = mapOf(VoiceProvider.GOOGLE_GEMINI.id to "gemini-live-1")
+        )
+        assertFalse(AppConfig.isVoiceOnlyModel(VoiceProvider.GOOGLE_GEMINI, liveConfig.activeChatModel))
+        assertTrue(AppConfig.isVoiceOnlyModel(VoiceProvider.GOOGLE_GEMINI, liveConfig.activeVoiceModel))
+        assertTrue(liveConfig.fallbackChatModels.isNotEmpty())
+
+        val textConfig = AppConfig(
+            provider = VoiceProvider.GOOGLE_GEMINI,
+            selectedModelsByProvider = mapOf(VoiceProvider.GOOGLE_GEMINI.id to "gemini-2.5-flash")
+        )
+        assertEquals("gemini-2.5-flash", textConfig.activeChatModel)
+        assertTrue(AppConfig.isVoiceOnlyModel(VoiceProvider.GOOGLE_GEMINI, textConfig.activeVoiceModel))
+    }
+
+    @Test
+    fun personaManagerInjectsDynamicLocalTimeAndBuildsModePrompts() {
+        val tz = TimeZone.getTimeZone("Asia/Kolkata")
+        val voicePrompt = PersonaManager.buildSystemInstruction(
+            persona = PersonaManager.findById("business_coach"),
+            voice = VoiceRegistry.findById("marcus"),
+            isVoiceMode = true,
+            nowMs = 1_766_796_823_000L,
+            timeZone = tz
+        )
+        assertTrue(voicePrompt.contains("Marcus"))
+        assertTrue(voicePrompt.contains("CURRENT LOCAL TIME:"))
+        assertTrue(voicePrompt.contains("Asia/Kolkata"))
+        assertTrue(voicePrompt.contains("VOICE DELIVERY"))
+
+        val chatPrompt = PersonaManager.buildSystemInstruction(
+            persona = PersonaManager.findById("strategy_mentor"),
+            voice = VoiceRegistry.findById("elena"),
+            isVoiceMode = false,
+            nowMs = 1_766_796_823_000L,
+            timeZone = tz
+        )
+        assertTrue(chatPrompt.contains("Elena"))
+        assertTrue(chatPrompt.contains("CHAT DELIVERY"))
+        assertTrue(chatPrompt.contains("markdown"))
+    }
+
+    @Test
+    fun sessionRecordDerivesConciseTwoToFourWordTitles() {
+        assertEquals("4 min", SessionRecord.formatDuration(240L))
+        assertEquals("35 sec", SessionRecord.formatDuration(35L))
+        assertEquals("Today", SessionRecord.formatRelativeDate(1_000_000L, 1_000_000L))
+        assertEquals(
+            "Pricing strategy for SaaS",
+            SessionRecord.deriveTitle("Can you please pricing strategy for SaaS startups?", "Senior Advisor")
+        )
+        assertEquals(
+            "Raise prices next quarter",
+            SessionRecord.deriveTitle("Hey Vesper raise prices next quarter please?", "Senior Advisor")
+        )
+    }
+
+    @Test
+    fun sessionRecordSortsSavedFirstAndFormatsDateTime() {
+        val unsavedOlder = SessionRecord(
+            id = "u_old",
+            title = "Older Unsaved",
+            timestampMs = 1_000_000L,
+            durationSeconds = 30L,
+            voiceName = "Marcus",
+            personaTitle = "Senior Advisor",
+            messages = emptyList(),
+            isSaved = false
+        )
+        val unsavedNewest = SessionRecord(
+            id = "u_new",
+            title = "Newest Unsaved",
+            timestampMs = 5_000_000L,
+            durationSeconds = 45L,
+            voiceName = "Marcus",
+            personaTitle = "Senior Advisor",
+            messages = emptyList(),
+            isSaved = false
+        )
+        val savedEarlier = SessionRecord(
+            id = "s_early",
+            title = "Saved Earlier",
+            timestampMs = 2_000_000L,
+            durationSeconds = 60L,
+            voiceName = "Elena",
+            personaTitle = "Senior Advisor",
+            messages = emptyList(),
+            isSaved = true,
+            savedAtMs = 3_000_000L,
+            isCustomTitle = true
+        )
+        val savedMostRecent = SessionRecord(
+            id = "s_recent",
+            title = "Saved Most Recent",
+            timestampMs = 1_500_000L,
+            durationSeconds = 90L,
+            voiceName = "Elena",
+            personaTitle = "Senior Advisor",
+            messages = emptyList(),
+            isSaved = true,
+            savedAtMs = 9_000_000L,
+            isCustomTitle = true
+        )
+
+        val sorted = SessionRecord.sortSavedFirst(
+            listOf(unsavedOlder, savedEarlier, unsavedNewest, savedMostRecent)
+        )
+        assertEquals(
+            listOf("s_recent", "s_early", "u_new", "u_old"),
+            sorted.map { it.id }
+        )
+
+        val formatted = SessionRecord.formatDateTime(1_000_000L, 1_000_000L)
+        assertTrue(formatted.startsWith("Today • "))
+        assertTrue(formatted.contains(":"))
+    }
+
+    @Test
+    fun audioPipelineRmsMeteringDetectsSilenceAndSpeech() {
+        val silence = ByteArray(640)
+        assertEquals(0f, AudioPipeline.computeNormalizedRms(silence, silence.size), 0.0001f)
+
+        val tone = ByteArray(640)
+        for (i in tone.indices step 2) {
+            val sample: Short = 12000
+            tone[i] = (sample.toInt() and 0xFF).toByte()
+            tone[i + 1] = ((sample.toInt() shr 8) and 0xFF).toByte()
+        }
+        assertTrue(AudioPipeline.computeNormalizedRms(tone, tone.size) > 0.5f)
+    }
+
+    @Test
+    fun customApiProtocolNormalizesUrlsAndAutoDetectsProviders() {
+        // OpenRouter
+        assertEquals(
+            CustomApiProtocol.OPENAI_COMPATIBLE,
+            CustomApiProtocol.resolve(CustomApiProtocol.AUTO_DETECT, "https://openrouter.ai/api/v1")
+        )
+        assertEquals(
+            "https://openrouter.ai/api/v1",
+            CustomApiProtocol.openAiV1Root("https://openrouter.ai/api/v1/")
+        )
+        assertEquals(
+            "https://openrouter.ai/api/v1",
+            CustomApiProtocol.openAiV1Root("https://openrouter.ai")
+        )
+
+        // Groq & DeepSeek
+        assertEquals(
+            CustomApiProtocol.OPENAI_COMPATIBLE,
+            CustomApiProtocol.resolve(CustomApiProtocol.AUTO_DETECT, "https://api.groq.com/openai/v1")
+        )
+        assertEquals(
+            "https://api.groq.com/openai/v1",
+            CustomApiProtocol.openAiV1Root("https://api.groq.com/openai/v1/chat/completions")
+        )
+        assertEquals(
+            "https://api.deepseek.com/v1",
+            CustomApiProtocol.openAiV1Root("https://api.deepseek.com/")
+        )
+
+        // Ollama Local (keyless)
+        assertEquals(
+            CustomApiProtocol.OLLAMA_LOCAL,
+            CustomApiProtocol.resolve(CustomApiProtocol.AUTO_DETECT, "http://localhost:11434")
+        )
+        assertEquals(
+            "http://localhost:11434",
+            CustomApiProtocol.ollamaRoot("http://localhost:11434/v1/")
+        )
+        assertTrue(CustomApiProtocol.isLocalEndpoint("http://localhost:11434"))
+        assertTrue(CustomApiProtocol.isLocalEndpoint("http://127.0.0.1:1234/v1"))
+        assertFalse(CustomApiProtocol.isLocalEndpoint("https://api.deepseek.com/v1"))
+
+        // Gemini & Anthropic proxies
+        assertEquals(
+            CustomApiProtocol.GOOGLE_GEMINI,
+            CustomApiProtocol.resolve(CustomApiProtocol.AUTO_DETECT, "https://generativelanguage.googleapis.com/v1beta")
+        )
+        assertEquals(
+            CustomApiProtocol.ANTHROPIC_CLAUDE,
+            CustomApiProtocol.resolve(CustomApiProtocol.AUTO_DETECT, "https://api.anthropic.com")
+        )
+
+        // Realtime WebSocket detection
+        assertTrue(CustomApiProtocol.isRealtimeWebSocketUrl("wss://api.openai.com/v1/realtime", "gpt-4o-realtime"))
+        assertTrue(CustomApiProtocol.isRealtimeWebSocketUrl("https://api.openai.com/v1", "gpt-4o-realtime-preview"))
+        assertFalse(CustomApiProtocol.isRealtimeWebSocketUrl("https://openrouter.ai/api/v1", "openai/gpt-4o"))
+    }
+
+    @Test
+    fun savedProvidersMultiPinAssignsAndReindexesPrioritiesCleanly() {
+        val p1 = SavedProviderProfile(
+            id = "p1",
+            apiMode = ApiMode.DIRECT,
+            displayName = "Gemini",
+            directProvider = VoiceProvider.GOOGLE_GEMINI,
+            modelId = "gemini-live-1",
+            hasApiKey = true,
+            createdAtMs = 1L
+        )
+        val p2 = SavedProviderProfile(
+            id = "p2",
+            apiMode = ApiMode.CUSTOM,
+            displayName = SavedProviderProfile.inferCustomDisplayName("https://api.deepseek.com/v1"),
+            baseUrl = "https://api.deepseek.com/v1",
+            modelId = "deepseek-chat",
+            hasApiKey = true,
+            createdAtMs = 2L
+        )
+        val p3 = SavedProviderProfile(
+            id = "p3",
+            apiMode = ApiMode.CUSTOM,
+            displayName = SavedProviderProfile.inferCustomDisplayName("https://api.groq.com/openai/v1"),
+            baseUrl = "https://api.groq.com/openai/v1",
+            modelId = "llama-3.3-70b-versatile",
+            hasApiKey = true,
+            createdAtMs = 3L
+        )
+        assertEquals("DeepSeek", p2.displayName)
+        assertEquals("Groq", p3.displayName)
+
+        var list = listOf(p1, p2, p3)
+        list = SavedProviderProfile.togglePin(list, "p1")
+        list = SavedProviderProfile.togglePin(list, "p2")
+        list = SavedProviderProfile.togglePin(list, "p3")
+        assertEquals(1, list.first { it.id == "p1" }.priorityRank)
+        assertEquals(2, list.first { it.id == "p2" }.priorityRank)
+        assertEquals(3, list.first { it.id == "p3" }.priorityRank)
+
+        list = SavedProviderProfile.togglePin(list, "p1")
+        assertNull(list.first { it.id == "p1" }.priorityRank)
+        assertEquals(1, list.first { it.id == "p2" }.priorityRank)
+        assertEquals(2, list.first { it.id == "p3" }.priorityRank)
+    }
+
+    @Test
+    fun providerRouterOrdersChatVoiceAndAppliesTwoMinuteCooldown() {
+        var nowMs = 1_000_000L
+        val router = ProviderRouter(cooldownDurationMs = 120_000L, clockMs = { nowMs })
+
+        val pinnedCustom1 = SavedProviderProfile(
+            id = "custom1",
+            apiMode = ApiMode.CUSTOM,
+            displayName = "DeepSeek",
+            baseUrl = "https://api.deepseek.com/v1",
+            modelId = "deepseek-chat",
+            isEnabled = true,
+            priorityRank = 1,
+            hasApiKey = true,
+            createdAtMs = 1L
+        )
+        val pinnedLive2 = SavedProviderProfile(
+            id = "gemini2",
+            apiMode = ApiMode.DIRECT,
+            displayName = "Gemini",
+            directProvider = VoiceProvider.GOOGLE_GEMINI,
+            modelId = "gemini-live-1",
+            isEnabled = true,
+            priorityRank = 2,
+            hasApiKey = true,
+            createdAtMs = 2L
+        )
+        val unpinnedGroq = SavedProviderProfile(
+            id = "groq3",
+            apiMode = ApiMode.CUSTOM,
+            displayName = "Groq",
+            baseUrl = "https://api.groq.com/openai/v1",
+            modelId = "llama-3.3-70b-versatile",
+            isEnabled = true,
+            priorityRank = null,
+            hasApiKey = true,
+            createdAtMs = 3L
+        )
+        val disabled = SavedProviderProfile(
+            id = "off",
+            apiMode = ApiMode.DIRECT,
+            displayName = "OpenAI",
+            directProvider = VoiceProvider.OPENAI,
+            modelId = "gpt-realtime",
+            isEnabled = false,
+            priorityRank = 1,
+            hasApiKey = true,
+            createdAtMs = 4L
+        )
+
+        val all = listOf(unpinnedGroq, disabled, pinnedLive2, pinnedCustom1)
+        assertEquals(listOf("custom1", "gemini2", "groq3"), router.buildChatCandidates(all).map { it.id })
+        assertEquals(listOf("gemini2", "custom1", "groq3"), router.buildVoiceCandidates(all).map { it.id })
+
+        router.markExhausted("custom1", "HTTP 429")
+        assertTrue(router.isInCooldown("custom1"))
+        assertEquals(listOf("gemini2", "groq3", "custom1"), router.buildChatCandidates(all).map { it.id })
+        assertEquals("Switched to Priority 2 • Gemini", ProviderRouter.failoverLabel(pinnedLive2))
+
+        nowMs += 120_001L
+        assertFalse(router.isInCooldown("custom1"))
+        assertEquals(listOf("custom1", "gemini2", "groq3"), router.buildChatCandidates(all).map { it.id })
+
+        assertTrue(ProviderRouter.isFailoverError(ProviderHttpException(429, "rate limit")))
+        assertTrue(ProviderRouter.isFailoverError(ProviderHttpException(402, "insufficient balance")))
+        assertTrue(ProviderRouter.isFailoverError(ProviderHttpException(503, "busy")))
+        assertTrue(ProviderRouter.isFailoverError(ProviderHttpException(401, "invalid key")))
+        assertTrue(ProviderRouter.isFailoverError(SocketTimeoutException("timeout")))
+    }
+
+    @Test
+    fun phoneControlSafetyGateConnectivityParserAndFuzzyAppMatchingWork() {
+        assertTrue(PhoneControlEngine.requiresConfirmation("Tap Send message to Rahul"))
+        assertTrue(PhoneControlEngine.requiresConfirmation("Tap Pay Now"))
+        assertTrue(PhoneControlEngine.requiresConfirmation("Delete all chats"))
+        assertTrue(PhoneControlEngine.requiresConfirmation("Confirm", """{"nodes":[{"text":"Enter UPI PIN"}]}"""))
+        assertFalse(PhoneControlEngine.requiresConfirmation("Tap Search box", """{"nodes":[{"text":"YouTube"}]}"""))
+
+        val parsed = PhoneControlEngine.parseOpenAndAct("Open YouTube and search lo-fi music")
+        assertEquals("YouTube" to "In YouTube: search lo-fi music", parsed)
+
+        // Connectivity parser checks
+        assertEquals(
+            ConnectivityCommand(ConnectivityTarget.WIFI, true),
+            PhoneControlEngine.parseConnectivityCommand("turn on wi-fi")
+        )
+        assertEquals(
+            ConnectivityCommand(ConnectivityTarget.WIFI, false),
+            PhoneControlEngine.parseConnectivityCommand("wifi off")
+        )
+        assertEquals(
+            ConnectivityCommand(ConnectivityTarget.MOBILE_DATA, false),
+            PhoneControlEngine.parseConnectivityCommand("disable mobile data")
+        )
+        assertEquals(
+            ConnectivityCommand(ConnectivityTarget.HOTSPOT, true),
+            PhoneControlEngine.parseConnectivityCommand("enable portable hotspot")
+        )
+        assertEquals(
+            ConnectivityCommand(ConnectivityTarget.WIFI, null),
+            PhoneControlEngine.parseConnectivityCommand("toggle wifi")
+        )
+        assertNull(PhoneControlEngine.parseConnectivityCommand("what is my wifi password"))
+
+        val apps = listOf(
+            PhoneControlTools.AppCandidate("WhatsApp", "com.whatsapp"),
+            PhoneControlTools.AppCandidate("YouTube", "com.google.android.youtube"),
+            PhoneControlTools.AppCandidate("Spotify", "com.spotify.music")
+        )
+        assertEquals("com.whatsapp", PhoneControlTools.matchAppCandidate("whats", apps)?.packageName)
+        assertEquals("com.google.android.youtube", PhoneControlTools.matchAppCandidate("youtube", apps)?.packageName)
+        assertEquals("com.spotify.music", PhoneControlTools.matchAppCandidate("spotify", apps)?.packageName)
+
+        val summary = PermissionManager.summarize(
+            listOf(
+                PermissionItemState(PermissionId.ACCESSIBILITY, "Accessibility", "desc", PermissionCategory.CORE_SPECIAL, false),
+                PermissionItemState(PermissionId.OVERLAY, "Overlay", "desc", PermissionCategory.CORE_SPECIAL, true),
+                PermissionItemState(PermissionId.MICROPHONE, "Mic", "desc", PermissionCategory.RUNTIME, true)
+            )
+        )
+        assertEquals(2, summary.grantedCount)
+        assertEquals(3, summary.totalCount)
+        assertTrue(summary.needsRestrictedSettingsTip)
+    }
+}
