@@ -29,12 +29,14 @@ import com.example.core.voices.VoiceRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.util.UUID
 
 sealed interface VesperScreen {
@@ -101,6 +103,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     val providerStatusIsError: StateFlow<Boolean> = _providerStatusIsError.asStateFlow()
 
     private var chatJob: Job? = null
+    private var lastSentAttachment: ChatAttachment? = null
 
     fun setMenuOpen(open: Boolean) {
         _isMenuOpen.value = open
@@ -230,13 +233,38 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun retryLastMessage() {
+        if (_isChatStreaming.value) return
+        val current = _messages.value
+        val lastErrorIdx = current.indexOfLast { it.isError }
+        if (lastErrorIdx == -1) return
+        val lastUser = current.take(lastErrorIdx).lastOrNull { it.role == ChatRole.USER } ?: return
+        val attachmentToReuse = if (lastUser.attachmentName != null &&
+            lastSentAttachment?.displayName == lastUser.attachmentName
+        ) lastSentAttachment else null
+
+        val cleaned = current.toMutableList().apply {
+            removeAt(lastErrorIdx)
+            val userIdx = indexOfLast { it.id == lastUser.id }
+            if (userIdx >= 0) removeAt(userIdx)
+        }
+        _messages.value = cleaned
+        sendChatInternal(text = lastUser.text, attachment = attachmentToReuse)
+    }
+
     fun sendMessage() {
         val text = _inputText.value.trim()
         val attachment = _pendingAttachment.value
         if ((text.isEmpty() && attachment == null) || _isChatStreaming.value) return
+        _inputText.value = ""
+        _pendingAttachment.value = null
+        sendChatInternal(text = text, attachment = attachment)
+    }
 
+    private fun sendChatInternal(text: String, attachment: ChatAttachment?) {
         val cfg = config.value
         val apiKey = configRepository.getApiKey(cfg.provider, cfg.apiMode)
+        lastSentAttachment = attachment
         if (apiKey.isBlank()) {
             val userMsg = ChatMessage(
                 role = ChatRole.USER,
@@ -251,8 +279,6 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             )
             ensureSessionStarted()
             _messages.update { it + userMsg + errMsg }
-            _inputText.value = ""
-            _pendingAttachment.value = null
             _currentScreen.value = VesperScreen.Chat
             return
         }
@@ -274,8 +300,6 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
 
         val historySnapshot = _messages.value + userMsg
         _messages.update { it + userMsg + placeholderMsg }
-        _inputText.value = ""
-        _pendingAttachment.value = null
         _isChatStreaming.value = true
         _currentScreen.value = VesperScreen.Chat
 
@@ -291,22 +315,25 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         chatJob = viewModelScope.launch {
             val buffer = StringBuilder()
             try {
-                chatEngine.streamReply(
-                    provider = cfg.provider,
-                    apiMode = cfg.apiMode,
-                    customBaseUrl = cfg.customBaseUrl,
-                    apiKey = apiKey,
-                    model = cfg.activeChatModel,
-                    systemInstruction = systemInstruction,
-                    history = historySnapshot,
-                    attachment = attachment
-                ).collect { delta ->
-                    buffer.append(delta)
-                    val currentText = buffer.toString()
-                    _messages.update { list ->
-                        list.map {
-                            if (it.id == assistantMsgId) it.copy(text = currentText, isStreaming = true)
-                            else it
+                withTimeout(45_000L) {
+                    chatEngine.streamReply(
+                        provider = cfg.provider,
+                        apiMode = cfg.apiMode,
+                        customBaseUrl = cfg.customBaseUrl,
+                        apiKey = apiKey,
+                        model = cfg.activeChatModel,
+                        fallbackModels = cfg.fallbackChatModels,
+                        systemInstruction = systemInstruction,
+                        history = historySnapshot,
+                        attachment = attachment
+                    ).collect { delta ->
+                        buffer.append(delta)
+                        val currentText = buffer.toString()
+                        _messages.update { list ->
+                            list.map {
+                                if (it.id == assistantMsgId) it.copy(text = currentText, isStreaming = true)
+                                else it
+                            }
                         }
                     }
                 }
@@ -319,6 +346,17 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 persistCurrentThread()
+            } catch (_: TimeoutCancellationException) {
+                chatEngine.cancelActive()
+                _messages.update { list ->
+                    list.map {
+                        if (it.id == assistantMsgId) it.copy(
+                            text = "Request timed out. Tap Retry to try again.",
+                            isStreaming = false,
+                            isError = true
+                        ) else it
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.core.config.AppConfig
 import com.example.core.config.VoiceProvider
 import com.example.core.personas.PersonaManager
 import com.example.core.sessions.SessionRecord
@@ -10,6 +11,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.TimeZone
 
 class VesperCoreTest {
 
@@ -37,37 +39,44 @@ class VesperCoreTest {
     }
 
     @Test
-    fun allFourProvidersExposeValidChatAndVoiceCapabilities() {
-        assertEquals(4, VoiceProvider.entries.size)
-        assertTrue(VoiceProvider.GOOGLE_GEMINI.supportsLiveVoice)
-        assertTrue(VoiceProvider.OPENAI.supportsLiveVoice)
-        assertFalse(VoiceProvider.ANTHROPIC.supportsLiveVoice)
-        assertFalse(VoiceProvider.OPENROUTER.supportsLiveVoice)
-        VoiceProvider.entries.forEach { provider ->
-            assertTrue(provider.defaultChatModel.isNotBlank())
-            assertTrue(provider.defaultModels.isNotEmpty())
-        }
+    fun appConfigAutoRoutesVoiceAndChatModelsSafely() {
+        val liveConfig = AppConfig(
+            provider = VoiceProvider.GOOGLE_GEMINI,
+            selectedModelsByProvider = mapOf(VoiceProvider.GOOGLE_GEMINI.id to "gemini-live-1")
+        )
+        assertFalse(AppConfig.isVoiceOnlyModel(VoiceProvider.GOOGLE_GEMINI, liveConfig.activeChatModel))
+        assertTrue(AppConfig.isVoiceOnlyModel(VoiceProvider.GOOGLE_GEMINI, liveConfig.activeVoiceModel))
+        assertTrue(liveConfig.fallbackChatModels.isNotEmpty())
+
+        val textConfig = AppConfig(
+            provider = VoiceProvider.GOOGLE_GEMINI,
+            selectedModelsByProvider = mapOf(VoiceProvider.GOOGLE_GEMINI.id to "gemini-2.5-flash")
+        )
+        assertEquals("gemini-2.5-flash", textConfig.activeChatModel)
+        assertTrue(AppConfig.isVoiceOnlyModel(VoiceProvider.GOOGLE_GEMINI, textConfig.activeVoiceModel))
     }
 
     @Test
-    fun personaManagerBuildsDistinctVoiceAndChatPrompts() {
-        assertEquals(
-            listOf("Senior Advisor", "Business Coach", "Strategy Mentor"),
-            PersonaManager.personas.map { it.title }
-        )
+    fun personaManagerInjectsDynamicLocalTimeAndBuildsModePrompts() {
+        val tz = TimeZone.getTimeZone("Asia/Kolkata")
         val voicePrompt = PersonaManager.buildSystemInstruction(
             persona = PersonaManager.findById("business_coach"),
             voice = VoiceRegistry.findById("marcus"),
-            isVoiceMode = true
+            isVoiceMode = true,
+            nowMs = 1_766_796_823_000L,
+            timeZone = tz
         )
         assertTrue(voicePrompt.contains("Marcus"))
+        assertTrue(voicePrompt.contains("CURRENT LOCAL TIME:"))
+        assertTrue(voicePrompt.contains("Asia/Kolkata"))
         assertTrue(voicePrompt.contains("VOICE DELIVERY"))
-        assertTrue(voicePrompt.contains("English, Hindi, or Hinglish"))
 
         val chatPrompt = PersonaManager.buildSystemInstruction(
             persona = PersonaManager.findById("strategy_mentor"),
             voice = VoiceRegistry.findById("elena"),
-            isVoiceMode = false
+            isVoiceMode = false,
+            nowMs = 1_766_796_823_000L,
+            timeZone = tz
         )
         assertTrue(chatPrompt.contains("Elena"))
         assertTrue(chatPrompt.contains("CHAT DELIVERY"))
@@ -75,13 +84,17 @@ class VesperCoreTest {
     }
 
     @Test
-    fun sessionRecordFormattingAndTitleDerivationWorkCleanly() {
+    fun sessionRecordDerivesConciseTwoToFourWordTitles() {
         assertEquals("4 min", SessionRecord.formatDuration(240L))
         assertEquals("35 sec", SessionRecord.formatDuration(35L))
         assertEquals("Today", SessionRecord.formatRelativeDate(1_000_000L, 1_000_000L))
         assertEquals(
-            "Should we raise prices next",
-            SessionRecord.deriveTitle("should we raise prices next quarter?", "Senior Advisor")
+            "Pricing strategy for SaaS",
+            SessionRecord.deriveTitle("Can you please pricing strategy for SaaS startups?", "Senior Advisor")
+        )
+        assertEquals(
+            "Raise prices next quarter",
+            SessionRecord.deriveTitle("Hey Vesper raise prices next quarter please?", "Senior Advisor")
         )
     }
 

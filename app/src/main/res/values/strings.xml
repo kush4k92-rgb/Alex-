@@ -30,6 +30,7 @@
     <string name="delete_session_body">Remove \"%1$s\" from your recent history?</string>
     <string name="action_delete">Delete</string>
     <string name="action_cancel">Cancel</string>
+    <string name="action_retry">Retry</string>
 
     <!-- AI Hub & Sub-screens -->
     <string name="ai_hub_title">AI Hub</string>

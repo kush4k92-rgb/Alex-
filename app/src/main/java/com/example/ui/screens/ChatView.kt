@@ -24,12 +24,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -79,6 +81,7 @@ fun ChatView(
     onOpenAiHub: () -> Unit,
     onStartVoice: () -> Unit,
     onSendMessage: () -> Unit,
+    onRetryMessage: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -116,7 +119,10 @@ fun ChatView(
                     if (message.role == ChatRole.USER) {
                         UserMessageBubble(message = message)
                     } else {
-                        AssistantMessageBubble(message = message)
+                        AssistantMessageBubble(
+                            message = message,
+                            onRetry = if (message.isError && !isStreaming) onRetryMessage else null
+                        )
                     }
                 }
             }
@@ -180,7 +186,10 @@ private fun UserMessageBubble(message: ChatMessage) {
 }
 
 @Composable
-private fun AssistantMessageBubble(message: ChatMessage) {
+private fun AssistantMessageBubble(
+    message: ChatMessage,
+    onRetry: (() -> Unit)? = null
+) {
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
     var copied by remember(message.id) { mutableStateOf(false) }
@@ -232,8 +241,27 @@ private fun AssistantMessageBubble(message: ChatMessage) {
                             text = message.text,
                             style = MaterialTheme.typography.bodyMedium,
                             color = CallRed,
-                            modifier = Modifier.padding(bottom = 6.dp)
+                            modifier = Modifier.padding(bottom = 2.dp)
                         )
+                        if (onRetry != null) {
+                            TextButton(
+                                onClick = onRetry,
+                                modifier = Modifier.testTag("retry_chat_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    tint = NeonCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.action_retry),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = NeonCyan
+                                )
+                            }
+                        }
                     }
                     else -> {
                         MarkdownText(

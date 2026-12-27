@@ -13,33 +13,42 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,8 +63,10 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
@@ -67,7 +78,10 @@ import com.example.ui.theme.CallRed
 import com.example.ui.theme.CoolGrey
 import com.example.ui.theme.CrispWhite
 import com.example.ui.theme.CyanBlueBrush
+import com.example.ui.theme.CyanGlowBorder
+import com.example.ui.theme.CyanGlowWash
 import com.example.ui.theme.NavyBackground
+import com.example.ui.theme.NavyNavBar
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.SlateSurface
@@ -78,6 +92,7 @@ import com.example.ui.theme.StatusGreen
  * Screen 5A: AI Provider Configuration.
  * Strictly zero manual VAD, barge-in, reconnect, or debug toggles.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AiProviderScreen(
     config: AppConfig,
@@ -105,21 +120,34 @@ fun AiProviderScreen(
     }
 
     var providerMenuOpen by remember { mutableStateOf(false) }
-    var modelMenuOpen by remember { mutableStateOf(false) }
+    var modelSheetOpen by remember { mutableStateOf(false) }
     var personaMenuOpen by remember { mutableStateOf(false) }
 
-    val availableModels = remember(provider, config.detectedModels, selectedModel) {
-        buildList {
-            if (config.provider == provider && config.detectedModels.isNotEmpty()) {
-                addAll(config.detectedModels)
-            }
-            addAll(provider.defaultModels)
-            if (selectedModel.isNotBlank()) add(selectedModel)
-        }.distinct()
+    // Prefer real fetched models; only show selected/defaults before first live fetch.
+    val availableModels = remember(provider, config.provider, config.detectedModels, selectedModel) {
+        val fetched = if (config.provider == provider) config.detectedModels else emptyList()
+        if (fetched.isNotEmpty()) {
+            (listOf(selectedModel).filter { it.isNotBlank() && it in fetched } + fetched).distinct()
+        } else {
+            (provider.defaultModels + selectedModel).filter { it.isNotBlank() }.distinct()
+        }
     }
+
+    // Automatically select the first detected model if the current selection isn't valid anymore.
+    LaunchedEffect(config.detectedModels, provider) {
+        if (config.provider == provider && config.detectedModels.isNotEmpty()) {
+            if (selectedModel.isBlank() || selectedModel !in config.detectedModels) {
+                selectedModel = config.detectedModels.first()
+            }
+        }
+    }
+
     val activePersona = remember(selectedPersonaId) { PersonaManager.findById(selectedPersonaId) }
-    val hasSavedKey = if (apiMode == ApiMode.CUSTOM) config.hasCustomKey || (provider.id in config.savedKeyProviders)
-        else (provider.id in config.savedKeyProviders)
+    val hasSavedKey = if (apiMode == ApiMode.CUSTOM) {
+        config.hasCustomKey || (provider.id in config.savedKeyProviders)
+    } else {
+        (provider.id in config.savedKeyProviders)
+    }
 
     Column(
         modifier = modifier
@@ -287,7 +315,7 @@ fun AiProviderScreen(
                 }
             }
 
-            // API Key Input (masked + eye toggle + one-tap clipboard paste)
+            // API Key Input (strictly single-line masked + eye toggle + clipboard paste)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 FieldLabel(stringResource(R.string.settings_api_key))
                 Surface(
@@ -310,16 +338,23 @@ fun AiProviderScreen(
                         ) {
                             if (apiKey.isEmpty()) {
                                 Text(
-                                    text = if (hasSavedKey) "••••••••••••••••••••"
+                                    text = if (hasSavedKey) "••••••••••••••••"
                                         else provider.keyPlaceholder,
                                     style = MaterialTheme.typography.bodyLarge,
-                                    color = CoolGrey
+                                    color = CoolGrey,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             BasicTextField(
                                 value = apiKey,
-                                onValueChange = { apiKey = it },
+                                onValueChange = { apiKey = it.replace("\n", "").replace("\r", "") },
                                 singleLine = true,
+                                maxLines = 1,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Password,
+                                    autoCorrectEnabled = false
+                                ),
                                 visualTransformation = if (showKey) {
                                     VisualTransformation.None
                                 } else {
@@ -350,7 +385,8 @@ fun AiProviderScreen(
 
                         IconButton(
                             onClick = {
-                                val pasted = clipboard.getText()?.text?.trim().orEmpty()
+                                val pasted = clipboard.getText()?.text?.trim()
+                                    ?.replace("\n", "")?.replace("\r", "").orEmpty()
                                 if (pasted.isNotEmpty()) apiKey = pasted
                             },
                             modifier = Modifier
@@ -368,7 +404,7 @@ fun AiProviderScreen(
                 }
             }
 
-            // Model label + Auto-Detect Refresh button + Dropdown
+            // Model label + Auto-Detect Refresh button + clean dark ModalBottomSheet Picker
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -400,58 +436,37 @@ fun AiProviderScreen(
                     }
                 }
 
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Surface(
-                        onClick = { modelMenuOpen = true },
-                        shape = RoundedCornerShape(16.dp),
-                        color = SlateSurface,
-                        border = BorderStroke(1.dp, SlateBorder),
+                Surface(
+                    onClick = { modelSheetOpen = true },
+                    shape = RoundedCornerShape(16.dp),
+                    color = SlateSurface,
+                    border = BorderStroke(1.dp, SlateBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(58.dp)
+                        .testTag("model_dropdown")
+                ) {
+                    Row(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(58.dp)
-                            .testTag("model_dropdown")
+                            .fillMaxSize()
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = selectedModel.ifBlank {
-                                    stringResource(R.string.settings_model_placeholder)
-                                },
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = if (selectedModel.isNotBlank()) CrispWhite else CoolGrey,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = null,
-                                tint = CoolGrey
-                            )
-                        }
-                    }
-
-                    DropdownMenu(
-                        expanded = modelMenuOpen,
-                        onDismissRequest = { modelMenuOpen = false },
-                        modifier = Modifier.background(SlateSurfaceAlt)
-                    ) {
-                        availableModels.forEach { modelId ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = modelId,
-                                        color = if (modelId == selectedModel) NeonCyan else CrispWhite
-                                    )
-                                },
-                                onClick = {
-                                    selectedModel = modelId
-                                    modelMenuOpen = false
-                                }
-                            )
-                        }
+                        Text(
+                            text = selectedModel.ifBlank {
+                                stringResource(R.string.settings_model_placeholder)
+                            },
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (selectedModel.isNotBlank()) CrispWhite else CoolGrey,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = CoolGrey
+                        )
                     }
                 }
             }
@@ -574,6 +589,95 @@ fun AiProviderScreen(
             Spacer(modifier = Modifier.height(10.dp))
         }
     }
+
+    if (modelSheetOpen) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { modelSheetOpen = false },
+            sheetState = sheetState,
+            containerColor = NavyNavBar,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_model),
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = CrispWhite
+                    )
+                    Text(
+                        text = "${availableModels.size} available",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = CoolGrey
+                    )
+                }
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .testTag("model_picker_sheet_list"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(availableModels, key = { it }) { modelId ->
+                        val isSelected = modelId == selectedModel
+                        Surface(
+                            onClick = {
+                                selectedModel = modelId
+                                modelSheetOpen = false
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isSelected) CyanGlowWash else SlateSurface,
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (isSelected) CyanGlowBorder else SlateBorder
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = modelId,
+                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                    ),
+                                    color = if (isSelected) NeonCyan else CrispWhite,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isSelected) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = NeonCyan,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+        }
+    }
 }
 
 @Composable
@@ -641,13 +745,16 @@ private fun DarkTextInputBox(
                 Text(
                     text = placeholder,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = CoolGrey
+                    color = CoolGrey,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
             BasicTextField(
                 value = value,
-                onValueChange = onValueChange,
+                onValueChange = { onValueChange(it.replace("\n", "").replace("\r", "")) },
                 singleLine = true,
+                maxLines = 1,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = CrispWhite),
                 cursorBrush = SolidColor(NeonCyan),
                 modifier = Modifier

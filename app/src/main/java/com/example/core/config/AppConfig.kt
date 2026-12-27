@@ -97,26 +97,55 @@ data class AppConfig(
     val activeChatModel: String
         get() {
             val selected = activeModel
-            if (provider == VoiceProvider.GOOGLE_GEMINI && selected.contains("live", ignoreCase = true)) {
-                return provider.defaultChatModel
-            }
-            if (provider == VoiceProvider.OPENAI && selected.contains("realtime", ignoreCase = true)) {
-                return provider.defaultChatModel
-            }
-            return selected
+            val isLiveOnly = isVoiceOnlyModel(provider, selected)
+            if (!isLiveOnly) return selected
+            val detectedChat = detectedModels.firstOrNull { !isVoiceOnlyModel(provider, it) }
+            return detectedChat ?: provider.defaultChatModel
         }
+
+    val fallbackChatModels: List<String>
+        get() = when (provider) {
+            VoiceProvider.GOOGLE_GEMINI -> listOf(
+                provider.defaultChatModel,
+                "gemini-3.5-flash-lite",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite"
+            )
+            VoiceProvider.OPENAI -> listOf(
+                provider.defaultChatModel,
+                "gpt-4o-mini",
+                "gpt-4o"
+            )
+            VoiceProvider.ANTHROPIC -> listOf(
+                "claude-haiku-4-5",
+                provider.defaultChatModel
+            )
+            VoiceProvider.OPENROUTER -> listOf(
+                provider.defaultChatModel,
+                "openai/gpt-4.1-mini"
+            )
+        }.filter { it.isNotBlank() && it != activeChatModel }.distinct()
 
     val activeVoiceModel: String
         get() {
             val selected = activeModel
-            if (provider == VoiceProvider.GOOGLE_GEMINI && !selected.contains("live", ignoreCase = true)) {
-                return provider.defaultVoiceModel
-            }
-            if (provider == VoiceProvider.OPENAI && !selected.contains("realtime", ignoreCase = true)) {
-                return provider.defaultVoiceModel
-            }
-            return selected
+            if (isVoiceOnlyModel(provider, selected)) return selected
+            val detectedLive = detectedModels.firstOrNull { isVoiceOnlyModel(provider, it) }
+            return detectedLive ?: provider.defaultVoiceModel
         }
+
+    companion object {
+        fun isVoiceOnlyModel(provider: VoiceProvider, model: String): Boolean {
+            val lower = model.lowercase()
+            return when (provider) {
+                VoiceProvider.GOOGLE_GEMINI ->
+                    lower.contains("live") || lower.contains("native-audio") || lower.contains("bidi")
+                VoiceProvider.OPENAI ->
+                    lower.contains("realtime")
+                VoiceProvider.ANTHROPIC, VoiceProvider.OPENROUTER -> false
+            }
+        }
+    }
 
     val hasActiveApiKey: Boolean
         get() = if (apiMode == ApiMode.CUSTOM) {

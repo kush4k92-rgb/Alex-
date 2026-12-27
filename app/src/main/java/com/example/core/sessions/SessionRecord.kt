@@ -50,11 +50,28 @@ data class SessionRecord(
             val cleaned = firstUserText
                 ?.replace(Regex("\\s+"), " ")
                 ?.trim()
-                ?.trimEnd('.', '?', '!')
+                ?.trimEnd('.', '?', '!', ',')
                 .orEmpty()
             if (cleaned.isEmpty()) return "$personaTitle Session"
-            val words = cleaned.split(" ").take(5).joinToString(" ")
-            return words.replaceFirstChar {
+
+            val fillerPrefixes = listOf(
+                "can you please ", "could you please ", "would you please ",
+                "can you ", "could you ", "please ", "tell me ", "explain ",
+                "help me ", "what is ", "what are ", "how do i ", "how can i ",
+                "hey vesper ", "hi vesper ", "hello vesper ", "hey ", "hi ", "hello "
+            )
+            var normalized = cleaned
+            val lower = normalized.lowercase(Locale.US)
+            for (prefix in fillerPrefixes) {
+                if (lower.startsWith(prefix)) {
+                    normalized = normalized.substring(prefix.length).trim()
+                    break
+                }
+            }
+            val words = normalized.split(" ").filter { it.isNotBlank() }
+            if (words.isEmpty()) return "$personaTitle Session"
+            val title = words.take(4).joinToString(" ")
+            return title.replaceFirstChar {
                 if (it.isLowerCase()) it.titlecase(Locale.US) else it.toString()
             }
         }

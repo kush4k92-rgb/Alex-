@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.VesperScreen
 import com.example.ui.VesperViewModel
@@ -44,10 +45,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val navyArgb = NavyBackground.toArgb()
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(NavyBackground.toArgb()),
-            navigationBarStyle = SystemBarStyle.dark(Color.Transparent.toArgb())
+            statusBarStyle = SystemBarStyle.dark(navyArgb),
+            navigationBarStyle = SystemBarStyle.dark(navyArgb)
         )
+        @Suppress("DEPRECATION")
+        window.statusBarColor = navyArgb
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = navyArgb
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
         setContent {
             VesperTheme {
                 VesperApp(viewModel = viewModel)
@@ -153,7 +167,8 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onOpenMenu = { viewModel.setMenuOpen(true) },
                     onOpenAiHub = viewModel::openAiHub,
                     onStartVoice = requestVoiceStart,
-                    onSendMessage = viewModel::sendMessage
+                    onSendMessage = viewModel::sendMessage,
+                    onRetryMessage = viewModel::retryLastMessage
                 )
 
                 VesperScreen.ActiveVoice -> ActiveVoiceScreen(

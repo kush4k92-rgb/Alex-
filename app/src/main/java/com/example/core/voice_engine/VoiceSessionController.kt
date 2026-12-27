@@ -214,12 +214,12 @@ class VoiceSessionController(
                         current.dropLast(1) + last.copy(isPartial = false)
                     } else current
                 }
-                last != null && last.role == role && last.isPartial && append -> {
-                    current.dropLast(1) + last.copy(text = last.text + text, isPartial = !isFinal)
+                last != null && last.role == role && (last.isPartial || append) -> {
+                    val merged = mergeTurnText(last.text, text, isAppend = append)
+                    current.dropLast(1) + last.copy(text = merged, isPartial = !isFinal)
                 }
                 text.isNotBlank() -> {
-                    val cleaned = current.dropLastWhile { it.role == role && it.isPartial && !append }
-                    (cleaned + TranscriptEntry(
+                    (current + TranscriptEntry(
                         role = role,
                         text = text.trimStart(),
                         isPartial = !isFinal
@@ -227,6 +227,22 @@ class VoiceSessionController(
                 }
                 else -> current
             }
+        }
+    }
+
+    private fun mergeTurnText(existing: String, incoming: String, isAppend: Boolean): String {
+        if (!isAppend) return incoming.trim()
+        if (existing.isEmpty()) return incoming.trimStart()
+        if (incoming.isEmpty()) return existing
+        val needsSpace = !existing.last().isWhitespace() &&
+            !incoming.first().isWhitespace() &&
+            incoming.first() !in listOf('.', ',', '!', '?', ';', ':', '\'', '"', ')')
+        return if (needsSpace && !existing.endsWith("-") && incoming.length > 1) {
+            // Avoid splitting streaming sub-word tokens from Gemini/OpenAI; only insert space if previous ends sentence or looks like a new word after punctuation
+            if (existing.last() in listOf('.', '!', '?', ';', ':')) "$existing $incoming"
+            else existing + incoming
+        } else {
+            existing + incoming
         }
     }
 

@@ -51,8 +51,10 @@ class AudioPipeline(
     private val isMuted = AtomicBoolean(false)
     private val isReleased = AtomicBoolean(false)
     private val playbackGeneration = AtomicInteger(0)
+    private val trackLock = Any()
     @Volatile private var currentVolume: Float = 1.0f
     @Volatile private var currentSpeed: Float = 1.0f
+    @Volatile private var lastAppliedSpeed: Float = 1.0f
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var previousSpeakerphone: Boolean = false
     private var audioModeConfigured = false
@@ -120,10 +122,13 @@ class AudioPipeline(
             return false
         }
 
-        audioTrack = track
-        applyTrackVolume(track, currentVolume)
-        track.play()
-        applyTrackSpeed(track, currentSpeed)
+        synchronized(trackLock) {
+            audioTrack = track
+            applyTrackVolumeLocked(track, currentVolume)
+            track.play()
+            lastAppliedSpeed = 1.0f
+            applyTrackSpeedLocked(track, currentSpeed)
+        }
         recorder.startRecording()
 
         startPlaybackLoop(track)
@@ -236,15 +241,17 @@ class AudioPipeline(
         while (playbackQueue.tryReceive().isSuccess) {
             // Drain pending audio frames
         }
-        try {
-            audioTrack?.let { track ->
-                if (track.state == AudioTrack.STATE_INITIALIZED) {
-                    track.pause()
-                    track.flush()
-                    track.play()
+        synchronized(trackLock) {
+            try {
+                audioTrack?.let { track ->
+                    if (track.state == AudioTrack.STATE_INITIALIZED) {
+                        track.pause()
+                        track.flush()
+                        track.play()
+                    }
                 }
-            }
-        } catch (_: Exception) {}
+            } catch (_: Exception) {}
+        }
         onOutputAmplitude(0f)
     }
 
@@ -255,31 +262,42 @@ class AudioPipeline(
     fun setOutputVolume(volume: Float) {
         val clamped = volume.coerceIn(0f, 1f)
         currentVolume = clamped
-        audioTrack?.let { applyTrackVolume(it, clamped) }
+        synchronized(trackLock) {
+            audioTrack?.let { applyTrackVolumeLocked(it, clamped) }
+        }
     }
 
     fun setSpeechSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.75f, 1.50f)
         currentSpeed = clamped
-        audioTrack?.let { applyTrackSpeed(it, clamped) }
+        synchronized(trackLock) {
+            audioTrack?.let { applyTrackSpeedLocked(it, clamped) }
+        }
     }
 
-    private fun applyTrackVolume(track: AudioTrack, volume: Float) {
+    private fun applyTrackVolumeLocked(track: AudioTrack, volume: Float) {
         try {
-            if (track.state == AudioTrack.STATE_INITIALIZED) {
+            if (!isReleased.get() && track.state == AudioTrack.STATE_INITIALIZED) {
                 track.setVolume(volume)
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.w(TAG, "AudioTrack volume update ignored: ${e.message}")
+        }
     }
 
-    private fun applyTrackSpeed(track: AudioTrack, speed: Float) {
+    private fun applyTrackSpeedLocked(track: AudioTrack, speed: Float) {
+        if (kotlin.math.abs(speed - lastAppliedSpeed) < 0.005f) return
         try {
-            if (track.state == AudioTrack.STATE_INITIALIZED) {
+            if (!isReleased.get() &&
+                track.state == AudioTrack.STATE_INITIALIZED &&
+                track.playState == AudioTrack.PLAYSTATE_PLAYING
+            ) {
                 val params = PlaybackParams().apply {
                     this.speed = speed
                     this.pitch = 1.0f
                 }
                 track.playbackParams = params
+                lastAppliedSpeed = speed
             }
         } catch (e: Exception) {
             Log.w(TAG, "AudioTrack speed update unsupported on device: ${e.message}")
@@ -299,20 +317,22 @@ class AudioPipeline(
                 release()
             }
         } catch (_: Exception) {}
-        try {
-            audioTrack?.apply {
-                if (playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    pause()
-                    flush()
-                    stop()
+        synchronized(trackLock) {
+            try {
+                audioTrack?.apply {
+                    if (playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        pause()
+                        flush()
+                        stop()
+                    }
+                    release()
                 }
-                release()
-            }
-        } catch (_: Exception) {}
+            } catch (_: Exception) {}
+            audioTrack = null
+        }
         echoCanceler = null
         noiseSuppressor = null
         audioRecord = null
-        audioTrack = null
         onOutputAmplitude(0f)
         restoreAudioMode()
         scope.cancel()

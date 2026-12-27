@@ -112,22 +112,56 @@ class OpenAiRealtimeEngine(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (isStopped.get()) return
-                scheduleReconnect()
+                val fatal = code == 1002 || code == 1003 || code == 1007 || code == 1008
+                if (fatal || (!isSessionReady.get() && config.apiMode == ApiMode.CUSTOM)) {
+                    stopInternal(emitIdle = false)
+                    val msg = if (code == 1008) {
+                        "Your API key was rejected or lacks Realtime voice access. Update it in AI Provider."
+                    } else {
+                        "This endpoint doesn't support live voice streaming. Check AI Provider settings."
+                    }
+                    callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = true))
+                } else if (!isSessionReady.get() && reconnectAttempts.get() >= 1) {
+                    stopInternal(emitIdle = false)
+                    callbacks?.onStateChanged(
+                        VoiceCallState.Error(
+                            "Couldn't start a live voice session. Check your key or model in AI Provider.",
+                            isAuthError = true
+                        )
+                    )
+                } else {
+                    scheduleReconnect()
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (isStopped.get()) return
                 val code = response?.code
                 Log.e(TAG, "OpenAI WS failure code=$code msg=${t.message}", t)
-                if (code == 401 || code == 403 || code == 404) {
-                    val msg = when (code) {
-                        401, 403 -> "API key rejected or lacks Realtime access."
-                        else -> "Model '${config.model}' unavailable."
+                when (code) {
+                    400, 401, 403, 404, 405, 426, 501 -> {
+                        val msg = when (code) {
+                            401, 403 -> "API key rejected or lacks Realtime voice access."
+                            404 -> "Voice model '${config.model}' unavailable."
+                            405, 426, 501 -> "This endpoint doesn't support live voice streaming."
+                            else -> "Voice session setup wasn't accepted."
+                        }
+                        stopInternal(emitIdle = false)
+                        callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = true))
                     }
-                    stopInternal(emitIdle = false)
-                    callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = true))
-                } else {
-                    scheduleReconnect()
+                    else -> {
+                        if (config.apiMode == ApiMode.CUSTOM && !isSessionReady.get()) {
+                            stopInternal(emitIdle = false)
+                            callbacks?.onStateChanged(
+                                VoiceCallState.Error(
+                                    "This Custom API doesn't support live WebSocket voice. Switch to Direct API in AI Provider.",
+                                    isAuthError = true
+                                )
+                            )
+                        } else {
+                            scheduleReconnect()
+                        }
+                    }
                 }
             }
         })
@@ -138,7 +172,7 @@ class OpenAiRealtimeEngine(
             put("type", "server_vad")
             put("threshold", 0.5)
             put("prefix_padding_ms", 280)
-            put("silence_duration_ms", 500)
+            put("silence_duration_ms", 900)
             put("interrupt_response", true)
             put("create_response", true)
         }

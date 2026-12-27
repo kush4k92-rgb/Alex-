@@ -1,6 +1,10 @@
 package com.example.core.personas
 
 import com.example.core.voices.VoiceProfile
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 data class PersonaProfile(
     val id: String,
@@ -10,7 +14,7 @@ data class PersonaProfile(
 
 /**
  * Mode-aware PersonaManager shared across both Voice and Chat modes.
- * Structured for future V2.0 industry personas, long-term memory, and RAG knowledge bases.
+ * Dynamically injects the device's real-time local date, day, time, and timezone on every request.
  */
 object PersonaManager {
 
@@ -37,14 +41,29 @@ object PersonaManager {
     fun findById(id: String?): PersonaProfile =
         personas.firstOrNull { it.id == id } ?: defaultPersona
 
+    fun formatCurrentLocalTime(
+        nowMs: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
+        val formatter = SimpleDateFormat("EEEE, MMMM d, yyyy 'at' h:mm a z", Locale.US).apply {
+            this.timeZone = timeZone
+        }
+        return "${formatter.format(Date(nowMs))} (${timeZone.id})"
+    }
+
     fun buildSystemInstruction(
         persona: PersonaProfile,
         voice: VoiceProfile,
         isVoiceMode: Boolean = true,
-        customContext: String = ""
+        customContext: String = "",
+        nowMs: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
     ): String = buildString {
         appendLine("You are ${voice.name}, acting as a ${persona.title}.")
         appendLine(persona.domainInstruction)
+        appendLine()
+        appendLine("CURRENT LOCAL TIME:")
+        appendLine("- ${formatCurrentLocalTime(nowMs, timeZone)}. Always use this exact local date, day, time, and timezone when relevant.")
         appendLine()
         appendLine("MATURITY & AUTHORITY:")
         appendLine("- Communicate with the calm authority, warmth, clarity, and practical judgment of a seasoned expert with 20–25 years of real-world experience.")

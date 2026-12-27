@@ -114,20 +114,51 @@ class GeminiLiveEngine(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (isStopped.get()) return
-                val isAuthOrConfig = code == 1007 || code == 1008 ||
-                    reason.contains("key", ignoreCase = true) ||
+                val setupFailed = !isSetupComplete.get()
+                val fatalCloseCode = code == 1002 || code == 1003 || code == 1007 || code == 1008
+                val isConfigReason = reason.contains("key", ignoreCase = true) ||
                     reason.contains("permission", ignoreCase = true) ||
-                    reason.contains("model", ignoreCase = true)
-                if (isAuthOrConfig) {
-                    stopInternal(emitIdle = false)
-                    callbacks?.onStateChanged(
-                        VoiceCallState.Error(
-                            reason.ifBlank { "Invalid API key, model, or voice configuration." },
-                            isAuthError = true
+                    reason.contains("model", ignoreCase = true) ||
+                    reason.contains("not found", ignoreCase = true) ||
+                    reason.contains("unsupported", ignoreCase = true) ||
+                    reason.contains("invalid", ignoreCase = true) ||
+                    reason.contains("quota", ignoreCase = true) ||
+                    reason.contains("policy", ignoreCase = true)
+                when {
+                    fatalCloseCode || isConfigReason -> {
+                        stopInternal(emitIdle = false)
+                        val msg = when {
+                            code == 1008 || reason.contains("key", ignoreCase = true) ||
+                                reason.contains("permission", ignoreCase = true) ->
+                                "Your API key was rejected or lacks Live Voice access. Update it in AI Provider."
+                            code == 1007 || reason.contains("model", ignoreCase = true) ||
+                                reason.contains("not found", ignoreCase = true) ->
+                                "Selected voice model isn't supported for live calls. Choose a Live model in AI Provider."
+                            code == 1002 || code == 1003 ->
+                                "This endpoint doesn't support live voice streaming. Switch to Direct API in AI Provider."
+                            else -> "Voice session couldn't start. Check your AI Provider settings."
+                        }
+                        callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = true))
+                    }
+                    setupFailed && config.apiMode == ApiMode.CUSTOM -> {
+                        stopInternal(emitIdle = false)
+                        callbacks?.onStateChanged(
+                            VoiceCallState.Error(
+                                "This Custom API doesn't appear to support live WebSocket voice. Switch to Direct API in AI Provider.",
+                                isAuthError = true
+                            )
                         )
-                    )
-                } else {
-                    scheduleReconnect()
+                    }
+                    setupFailed && reconnectAttempts.get() >= 1 -> {
+                        stopInternal(emitIdle = false)
+                        callbacks?.onStateChanged(
+                            VoiceCallState.Error(
+                                "Couldn't establish a live voice session. Check your API key or model in AI Provider.",
+                                isAuthError = true
+                            )
+                        )
+                    }
+                    else -> scheduleReconnect()
                 }
             }
 
@@ -135,16 +166,30 @@ class GeminiLiveEngine(
                 if (isStopped.get()) return
                 val code = response?.code
                 Log.e(TAG, "Gemini WS failure code=$code msg=${t.message}", t)
-                if (code == 400 || code == 401 || code == 403 || code == 404) {
-                    val message = when (code) {
-                        401, 403 -> "API key rejected. Update it in AI Provider."
-                        404 -> "Model '${config.model}' not found. Re-detect in AI Provider."
-                        else -> "Session rejected (HTTP $code)."
+                when (code) {
+                    400, 401, 403, 404, 405, 426, 501 -> {
+                        val message = when (code) {
+                            401, 403 -> "Your API key was rejected. Update it in AI Provider."
+                            404 -> "Live voice model '${config.model}' wasn't found. Pick a Live model in AI Provider."
+                            405, 426, 501 -> "This endpoint doesn't support live voice streaming. Switch to Direct API in AI Provider."
+                            else -> "Voice setup wasn't accepted. Check your AI Provider settings."
+                        }
+                        stopInternal(emitIdle = false)
+                        callbacks?.onStateChanged(VoiceCallState.Error(message, isAuthError = true))
                     }
-                    stopInternal(emitIdle = false)
-                    callbacks?.onStateChanged(VoiceCallState.Error(message, isAuthError = true))
-                } else {
-                    scheduleReconnect()
+                    else -> {
+                        if (config.apiMode == ApiMode.CUSTOM && !isSetupComplete.get()) {
+                            stopInternal(emitIdle = false)
+                            callbacks?.onStateChanged(
+                                VoiceCallState.Error(
+                                    "This Custom API doesn't support live WebSocket voice. Switch to Direct API in AI Provider.",
+                                    isAuthError = true
+                                )
+                            )
+                        } else {
+                            scheduleReconnect()
+                        }
+                    }
                 }
             }
         })
@@ -171,6 +216,13 @@ class GeminiLiveEngine(
                 })
                 put("inputAudioTranscription", JSONObject())
                 put("outputAudioTranscription", JSONObject())
+                put("realtimeInputConfig", JSONObject().apply {
+                    put("automaticActivityDetection", JSONObject().apply {
+                        put("disabled", false)
+                        put("silenceDurationMs", VAD_SILENCE_DURATION_MS)
+                        put("prefixPaddingMs", 280)
+                    })
+                })
             })
         }
         ws.send(setupJson.toString())
@@ -377,6 +429,7 @@ class GeminiLiveEngine(
     companion object {
         private const val TAG = "GeminiLiveEngine"
         private const val MAX_RECONNECT_ATTEMPTS = 3
+        private const val VAD_SILENCE_DURATION_MS = 900
         private const val BARGE_IN_RMS_THRESHOLD = 0.055f
         private const val BARGE_IN_FRAMES_REQUIRED = 4
     }
