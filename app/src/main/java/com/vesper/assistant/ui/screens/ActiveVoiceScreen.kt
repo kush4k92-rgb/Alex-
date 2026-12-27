@@ -29,6 +29,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +46,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vesper.assistant.R
+import com.vesper.assistant.core.config.ExecutionMode
 import com.vesper.assistant.core.voice_engine.VoiceCallState
 import com.vesper.assistant.ui.components.DarkGridBackground
 import com.vesper.assistant.ui.components.VoiceOrb
@@ -80,6 +82,8 @@ fun ActiveVoiceScreen(
     onVolumeChange: (Float) -> Unit,
     onSpeedChange: (Float) -> Unit,
     failoverNotice: String? = null,
+    executionMode: ExecutionMode = ExecutionMode.FAST,
+    onToggleExecutionMode: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var showAudioSheet by remember { mutableStateOf(false) }
@@ -151,6 +155,30 @@ fun ActiveVoiceScreen(
                                 letterSpacing = 1.2.sp
                             ),
                             color = badgeColor
+                        )
+                    }
+                }
+                if (onToggleExecutionMode != null) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        onClick = onToggleExecutionMode,
+                        shape = RoundedCornerShape(999.dp),
+                        color = SlateSurface,
+                        border = BorderStroke(
+                            1.dp,
+                            if (executionMode == ExecutionMode.FAST) CyanGlowBorder else SlateBorder
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("voice_mode_chip")
+                    ) {
+                        Text(
+                            text = executionMode.label.uppercase(),
+                            color = if (executionMode == ExecutionMode.FAST) NeonCyan else CoolGrey,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.8.sp,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
                 }

@@ -125,6 +125,26 @@ class PhoneControlOrchestrator private constructor(
             return PhoneControlOutcome(false, "")
         }
 
+        val executionMode = com.vesper.assistant.core.config.ConfigRepository(appContext).config.value.executionMode
+
+        // Ultra-fast (<200ms) deterministic Offline Local Command Router
+        OfflineCommandRouter.tryRoute(appContext, raw, executionMode)?.let { routed ->
+            if (routed.needsForegroundInBg) {
+                val launchIntent = android.content.Intent(appContext, com.vesper.assistant.MainActivity::class.java)
+                VesperControlOverlayService.postBgForegroundHandoffNotification(
+                    context = appContext,
+                    title = "Needs Foreground",
+                    detail = "${routed.summary} Tap Run & Return to execute.",
+                    runIntent = launchIntent
+                )
+                recordTrace(0, "bg_handoff", routed.summary, true)
+                return PhoneControlOutcome(true, "${routed.summary} Tap the notification to run & return.")
+            }
+            recordTrace(0, "offline:${routed.actionName}", routed.summary, true)
+            if (routed.actionName == "media_control") onMediaPlaybackStarted()
+            return PhoneControlOutcome(true, routed.summary)
+        }
+
         val lower = raw.lowercase(Locale.ROOT)
         // Fast connectivity toggles
         PhoneControlEngine.parseConnectivityCommand(lower)?.let { cmd ->
@@ -221,11 +241,33 @@ class PhoneControlOrchestrator private constructor(
                 recordTrace(0, "tool:open_app", "$appName -> ${res.message}", res.success)
                 ToolCallResult(request.callId, request.name, res.success, res.message, res.missingPermission != null)
             }
+            "read_current_screen" -> {
+                val includeShot = args.optBoolean("include_screenshot", false)
+                val res = ScreenContextReader.readCurrentScreen(appContext, includeScreenshot = includeShot)
+                recordTrace(0, "tool:read_current_screen", res.packageName.ifBlank { "active" }, res.success)
+                ToolCallResult(request.callId, request.name, res.success, res.readableText)
+            }
             "automate_app_task" -> {
                 val appName = args.optString("app_name").trim()
                 val goal = args.optString("full_goal").trim()
                 if (goal.isEmpty()) {
                     return ToolCallResult(request.callId, request.name, false, "Missing full_goal for app automation.")
+                }
+                val mode = com.vesper.assistant.core.config.ConfigRepository(appContext).config.value.executionMode
+                if (mode == com.vesper.assistant.core.config.ExecutionMode.BG) {
+                    val launchIntent = android.content.Intent(appContext, com.vesper.assistant.MainActivity::class.java)
+                    VesperControlOverlayService.postBgForegroundHandoffNotification(
+                        context = appContext,
+                        title = "Needs Foreground • $appName",
+                        detail = "Tap Run & Return to execute: $goal",
+                        runIntent = launchIntent
+                    )
+                    return ToolCallResult(
+                        request.callId,
+                        request.name,
+                        true,
+                        "BG mode active: this action needs foreground UI in $appName. Posted a Run & Return notification."
+                    )
                 }
                 val outcome = runMultiStepInOrchestrator(
                     appName = appName,

@@ -242,21 +242,23 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `vesperToolRegistry exports all 18 tool schemas across providers`() {
-        assertEquals(18, VesperToolRegistry.toolNames.size)
+    fun `vesperToolRegistry exports all 19 tool schemas across providers`() {
+        assertEquals(19, VesperToolRegistry.toolNames.size)
+        assertTrue(VesperToolRegistry.toolNames.contains("read_current_screen"))
         assertEquals(
-            18,
+            19,
             VesperToolRegistry.toGeminiToolsArray()
                 .getJSONObject(0)
                 .getJSONArray("functionDeclarations")
                 .length()
         )
-        assertEquals(18, VesperToolRegistry.toOpenAiChatToolsArray().length())
-        assertEquals(18, VesperToolRegistry.toOpenAiRealtimeToolsArray().length())
-        assertEquals(18, VesperToolRegistry.toAnthropicToolsArray().length())
+        assertEquals(19, VesperToolRegistry.toOpenAiChatToolsArray().length())
+        assertEquals(19, VesperToolRegistry.toOpenAiRealtimeToolsArray().length())
+        assertEquals(19, VesperToolRegistry.toAnthropicToolsArray().length())
         val fallback = VesperToolRegistry.toCompactPromptFallback()
         assertTrue(fallback.contains("open_app"))
         assertTrue(fallback.contains("automate_app_task"))
+        assertTrue(fallback.contains("read_current_screen"))
     }
 
     @Test
@@ -343,4 +345,111 @@ class ExampleRobolectricTest {
         val filtered = PhoneControlEngine.filterPlannerCandidates(ProviderRouter(), listOf(wsVoice, fastText))
         assertEquals(listOf("txt1"), filtered.map { it.id })
     }
+
+    @Test
+    fun `backupManager encrypts round trips and rejects wrong password`() {
+        val payload = com.vesper.assistant.core.config.BackupPayload(
+            includeApiKeys = false,
+            configJson = org.json.JSONObject().put("executionMode", "bg"),
+            privacyShieldPackages = setOf("com.phonepe.app"),
+            memoriesJson = org.json.JSONArray().put(org.json.JSONObject().put("text", "Prefers concise replies"))
+        )
+        val encrypted = com.vesper.assistant.core.config.BackupManager.encryptPayload(payload, "SecretPass#1")
+        assertFalse(encrypted.contains("Prefers concise replies"))
+
+        val decrypted = com.vesper.assistant.core.config.BackupManager.decryptPayload(encrypted, "SecretPass#1")
+        assertEquals("bg", decrypted.configJson.optString("executionMode"))
+        assertTrue(decrypted.privacyShieldPackages.contains("com.phonepe.app"))
+        assertEquals(1, decrypted.memoriesJson.length())
+
+        var threw = false
+        try {
+            com.vesper.assistant.core.config.BackupManager.decryptPayload(encrypted, "WrongPass")
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("Expected wrong password to throw", threw)
+    }
+
+    @Test
+    fun `phase1 and phase2 json helpers work accurately`() = runBlocking {
+        // Non-blocking voice tool response payloads
+        val geminiResp = com.vesper.assistant.core.voice_engine.GeminiLiveEngine.buildToolResponseJson(
+            callId = "c1",
+            name = "automate_app_task",
+            resultText = "{\"status\":\"started\"}"
+        )
+        val geminiRespStr = geminiResp.toString()
+        assertTrue(geminiRespStr.contains("toolResponse"))
+        assertTrue(geminiRespStr.contains("c1"))
+
+        val openAiResp = com.vesper.assistant.core.voice_engine.OpenAiRealtimeEngine.buildFunctionCallOutputJson(
+            callId = "o1",
+            output = "{\"status\":\"started\"}"
+        )
+        val openAiRespStr = openAiResp.toString()
+        assertTrue(openAiRespStr.contains("function_call_output"))
+        assertTrue(openAiRespStr.contains("o1"))
+
+        // Batch planning capped at 3 actions & abort-on-failure
+        val batchJson = """{"actions":[
+            {"action":"tap","query":"Search"},
+            {"action":"type","text":"music","submit":true},
+            {"action":"wait","ms":300},
+            {"action":"back"}
+        ]}"""
+        val batch = PhoneControlEngine.parsePlannedBatchJson(batchJson)
+        assertEquals(3, batch.size)
+
+        var executedCount = 0
+        val completed = PhoneControlEngine.executeVerifiedBatch(batch) { _ ->
+            executedCount += 1
+            executedCount == 1 // 2nd action fails -> abort immediately
+        }
+        assertEquals(1, completed)
+        assertEquals(2, executedCount)
+
+        // Screen context reader text extraction
+        val tree = """{"package":"com.vesper.reader","nodes":[{"text":"Headline One"},{"text":"Summary text"},{"text":""}]}"""
+        val readable = com.vesper.assistant.core.phone_control.ScreenContextReader.extractReadableTextFromTreeJson(tree)
+        assertTrue(readable.contains("Headline One"))
+        assertTrue(readable.contains("Summary text"))
+
+        // Update manifest parser & SHA-256 verification
+        val manifest = com.vesper.assistant.core.updater.AppUpdateChecker.parseManifest(
+            """{"versionCode":3,"versionName":"2.1.0","apkUrl":"https://example.com/v.apk","sha256":"abcdef1234567890abcdef1234567890","changelog":"Speed boost"}"""
+        )
+        assertEquals(3, manifest?.versionCode)
+        assertEquals("2.1.0", manifest?.versionName)
+
+        val tempFile = java.io.File.createTempFile("vesper_test", ".bin")
+        try {
+            tempFile.writeText("vesper-integrity-check")
+            val expected = com.vesper.assistant.core.updater.AppUpdateChecker.sha256Hex("vesper-integrity-check".toByteArray())
+            assertTrue(com.vesper.assistant.core.updater.AppUpdateChecker.verifyFileSha256(tempFile, expected))
+            assertFalse(com.vesper.assistant.core.updater.AppUpdateChecker.verifyFileSha256(tempFile, "0".repeat(64)))
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun `personaRepository persists custom personas across reloads`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.vesper.assistant.core.personas.PersonaRepository(context)
+        repo.customPersonas.value.forEach { repo.deleteCustomPersona(it.id) }
+
+        val saved = repo.saveCustomPersona(
+            name = "Legal Counsel",
+            roleTitle = "Contract Specialist",
+            tone = com.vesper.assistant.core.personas.PersonaTone.ANALYTICAL,
+            instructions = "Identify risks, indemnity traps, and key negotiation points."
+        )
+        assertTrue(saved != null)
+        val reloaded = com.vesper.assistant.core.personas.PersonaRepository(context).customPersonas.value
+        assertEquals(1, reloaded.size)
+        assertEquals("Legal Counsel", reloaded.first().name)
+        assertEquals(com.vesper.assistant.core.personas.PersonaTone.ANALYTICAL, reloaded.first().tone)
+    }
 }
+

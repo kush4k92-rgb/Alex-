@@ -250,6 +250,13 @@ object VesperToolRegistry {
             name = "stop_automation",
             description = "Immediately cancel/stop any running phone or app automation task.",
             params = emptyList()
+        ),
+        ToolSpec(
+            name = "read_current_screen",
+            description = "Read-only extraction of visible text on the current screen (WhatsApp, Gmail, Chrome, PDFs, popups) without modifying anything.",
+            params = listOf(
+                ToolParam("include_screenshot", "boolean", "Attach throttled screenshot for visual/chart questions", required = false)
+            )
         )
     )
 

@@ -171,4 +171,85 @@
     <string name="cd_toggle_recent">Toggle recent chats</string>
     <string name="cd_dismiss">Dismiss</string>
     <string name="cd_close">Close</string>
+
+    <!-- V2.0 Additions -->
+    <string name="qs_tile_label">VESPER Voice</string>
+    <string name="mode_fast">Fast</string>
+    <string name="mode_bg">BG</string>
+    <string name="mode_fast_hint">Instant local control + fast app launch</string>
+    <string name="mode_bg_hint">Safe background execution with handoff notices</string>
+
+    <!-- Privacy Shield -->
+    <string name="privacy_shield_title">Privacy Shield</string>
+    <string name="privacy_shield_subtitle_format">%1$d Protected Apps</string>
+    <string name="privacy_shield_search_hint">Search installed apps...</string>
+    <string name="privacy_shield_info">Protected apps are blocked from screen reads, screenshots, and taps.</string>
+    <string name="privacy_shield_default_badge">Sensitive</string>
+
+    <!-- Triggers & Quick Access -->
+    <string name="default_assistant_title">Set as Default Assistant</string>
+    <string name="default_assistant_subtitle">Open Voice Input settings</string>
+    <string name="floating_trigger_title">Floating Quick Trigger</string>
+    <string name="floating_trigger_subtitle">Draggable 48dp voice bubble over apps</string>
+
+    <!-- AI Hub Additions -->
+    <string name="ai_hub_personas_title">Personas</string>
+    <string name="ai_hub_personas_subtitle">Built-in &amp; custom advisors</string>
+    <string name="usage_card_title">Usage &amp; Vision Cap</string>
+    <string name="usage_chat_today">Chat Requests</string>
+    <string name="usage_voice_today">Voice Minutes</string>
+    <string name="usage_vision_today">Vision Shots</string>
+    <string name="usage_cap_label">Daily Vision Cap</string>
+    <string name="usage_cap_unlimited">Unlimited</string>
+
+    <!-- Settings V2.0 Additions -->
+    <string name="settings_memory_title">Memory</string>
+    <string name="settings_memory_subtitle_on">%1$d saved facts • Active</string>
+    <string name="settings_memory_subtitle_off">Paused</string>
+    <string name="settings_backup_title">Backup &amp; Restore</string>
+    <string name="settings_backup_subtitle">Encrypted .vesper archive</string>
+    <string name="settings_license_title">License &amp; Plan</string>
+    <string name="settings_about_title">About &amp; Updates</string>
+    <string name="settings_about_subtitle">Version %1$s • Check for Updates</string>
+
+    <!-- Memory Screen -->
+    <string name="memory_toggle_label">Use Memory in Replies</string>
+    <string name="memory_add_button">Add Memory</string>
+    <string name="memory_clear_all">Clear All</string>
+    <string name="memory_empty">No saved memories yet. VESPER stores up to 12 key facts per prompt.</string>
+
+    <!-- Persona Builder -->
+    <string name="persona_builder_title">Personas</string>
+    <string name="persona_create_title">Create Persona</string>
+    <string name="persona_edit_title">Edit Persona</string>
+    <string name="persona_name_label">Name</string>
+    <string name="persona_role_label">Role / Expertise</string>
+    <string name="persona_tone_label">Tone</string>
+    <string name="persona_instructions_label">Custom Instructions</string>
+    <string name="persona_built_in_badge">Built-in</string>
+    <string name="persona_custom_badge">Custom</string>
+
+    <!-- Backup & Restore -->
+    <string name="backup_title">Backup &amp; Restore</string>
+    <string name="backup_password_label">Encryption Password</string>
+    <string name="backup_include_keys">Include API Keys</string>
+    <string name="backup_export_button">Export .vesper</string>
+    <string name="backup_import_button">Restore .vesper</string>
+
+    <!-- License Screen -->
+    <string name="license_title">License &amp; Plan</string>
+    <string name="license_key_label">License Key</string>
+    <string name="license_key_placeholder">VSP-XXXX-XXXX-XXXX</string>
+    <string name="license_activate_button">Activate License</string>
+    <string name="license_deactivate_button">Deactivate License</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_skip">Skip</string>
+    <string name="onboarding_next">Next</string>
+    <string name="onboarding_finish">Start Using VESPER</string>
+
+    <!-- Updates -->
+    <string name="update_dialog_title">Update Available</string>
+    <string name="update_download_install">Download &amp; Install</string>
+    <string name="update_later">Later</string>
 </resources>

@@ -273,6 +273,17 @@ class PhoneControlEngine(
 
                 VesperControlOverlayService.showStatus(appContext, "Step $step/$MAX_STEPS • Reading screen...")
                 val perception = a11y.perceiveScreen()
+                if (com.vesper.assistant.core.privacy.PrivacyShieldRepository.getInstance(appContext).isProtected(perception.packageName)) {
+                    onTraceStep(
+                        DiagnosticTraceEntry(
+                            step = step,
+                            action = "privacy_shield",
+                            detail = "Blocked ${perception.packageName} by Privacy Shield.",
+                            success = true
+                        )
+                    )
+                    return PhoneControlOutcome(true, com.vesper.assistant.core.privacy.PrivacyShieldRepository.BLOCKED_MESSAGE)
+                }
                 val currentHash = computeScreenHash(perception.jsonSnapshot)
                 if (currentHash == lastScreenHash) {
                     consecutiveSameScreenCount++
@@ -296,25 +307,31 @@ class PhoneControlEngine(
                         pushSummary(recentSummaries, "S$step: $note")
                         onTraceStep(DiagnosticTraceEntry(step = step, action = "popup_dismiss", detail = note, success = true))
                         lastActionFailed = false
-                        a11y.waitForUiSettle(perception.packageName, minWaitMs = 400L, maxWaitMs = 2500L)
+                        a11y.waitForUiSettle(perception.packageName, minWaitMs = 260L, maxWaitMs = 1800L)
                         continue
                     }
                 }
 
-                // Conditional screenshot vision fallback (1 image max, respects 1150ms cooldown + FLAG_SECURE)
+                // Conditional screenshot vision fallback (1 image max, respects 1150ms cooldown + FLAG_SECURE + Vision Cap)
                 val needsVision = perception.isSparseOrWebView || lastActionFailed || consecutiveSameScreenCount >= 2
                 var screenshotAttachment: ChatAttachment? = null
                 if (needsVision) {
-                    VesperControlOverlayService.showStatus(appContext, "Step $step/$MAX_STEPS • Inspecting screen...")
-                    when (val capture = a11y.captureScreenResult(maxWidth = 720, quality = 65)) {
-                        is ScreenCaptureResult.Success -> {
-                            screenshotAttachment = ChatAttachment(
-                                uriString = "screen://capture",
-                                displayName = "screen.jpg",
-                                mimeType = "image/jpeg",
-                                base64Data = capture.base64Jpeg
-                            )
-                        }
+                    val usage = com.vesper.assistant.core.config.UsageTracker.getInstance(appContext)
+                    val dailyCap = com.vesper.assistant.core.config.ConfigRepository(appContext).config.value.visionDailyCap
+                    if (!usage.canCaptureVisionScreenshot(dailyCap)) {
+                        pushSummary(recentSummaries, "S$step: vision cap reached ($dailyCap/day), using text tree")
+                    } else {
+                        VesperControlOverlayService.showStatus(appContext, "Step $step/$MAX_STEPS • Inspecting screen...")
+                        when (val capture = a11y.captureScreenResult(maxWidth = 720, quality = 65)) {
+                            is ScreenCaptureResult.Success -> {
+                                usage.recordVisionScreenshot()
+                                screenshotAttachment = ChatAttachment(
+                                    uriString = "screen://capture",
+                                    displayName = "screen.jpg",
+                                    mimeType = "image/jpeg",
+                                    base64Data = capture.base64Jpeg
+                                )
+                            }
                         ScreenCaptureResult.SecureScreenBlocked -> {
                             onStateChanged(AutomationState.PAUSED_HANDOVER)
                             onTraceStep(
@@ -339,8 +356,9 @@ class PhoneControlEngine(
                             a11y.waitForUiSettle(null, minWaitMs = 500L, maxWaitMs = 2500L)
                             continue
                         }
-                        ScreenCaptureResult.Throttled, is ScreenCaptureResult.Unavailable -> {
-                            // Proceed safely with accessibility node tree.
+                            ScreenCaptureResult.Throttled, is ScreenCaptureResult.Unavailable -> {
+                                // Proceed safely with accessibility node tree.
+                            }
                         }
                     }
                 }
@@ -423,8 +441,8 @@ class PhoneControlEngine(
 
                 a11y.waitForUiSettle(
                     targetPackage = null,
-                    minWaitMs = 420L,
-                    maxWaitMs = 3000L
+                    minWaitMs = 220L,
+                    maxWaitMs = 1800L
                 )
             }
 
@@ -1030,5 +1048,53 @@ class PhoneControlEngine(
                 null
             }
         }
+
+        /**
+         * Parses up to 3 chained atomic actions (`{"actions":[...]}`) for verified multi-action
+         * batching. Falls back to single-action parsing when `"actions"` is absent.
+         */
+        fun parsePlannedBatchJson(rawReply: String): List<PlannedStepAction> {
+            val jsonSlice = extractBalancedJsonObject(rawReply) ?: return emptyList()
+            return try {
+                val root = JSONObject(jsonSlice)
+                val arr = root.optJSONArray("actions")
+                if (arr != null && arr.length() > 0) {
+                    buildList {
+                        for (i in 0 until minOf(arr.length(), MAX_BATCH_ACTIONS)) {
+                            val item = arr.optJSONObject(i) ?: continue
+                            parsePlannedActionJson(item.toString())?.let { add(it) }
+                        }
+                    }
+                } else {
+                    listOfNotNull(parsePlannedActionJson(jsonSlice))
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        /**
+         * Anti-blind-tap batch runner helper: executes actions sequentially and immediately
+         * aborts remaining actions if any step fails or triggers a sensitive/unexpected state.
+         */
+        suspend fun executeVerifiedBatch(
+            actions: List<PlannedStepAction>,
+            executeOne: suspend (PlannedStepAction) -> Boolean
+        ): Int {
+            var completed = 0
+            for (action in actions.take(MAX_BATCH_ACTIONS)) {
+                val ok = executeOne(action)
+                if (!ok) break
+                completed++
+                if (action.sensitive || action is PlannedStepAction.AskUserHandover ||
+                    action is PlannedStepAction.Done || action is PlannedStepAction.Fail
+                ) {
+                    break
+                }
+            }
+            return completed
+        }
+
+        const val MAX_BATCH_ACTIONS = 3
     }
 }

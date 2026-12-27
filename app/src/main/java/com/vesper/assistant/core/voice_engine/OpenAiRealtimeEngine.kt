@@ -36,7 +36,7 @@ class OpenAiRealtimeEngine(
 
     override val provider: VoiceProvider = VoiceProvider.OPENAI
 
-    private val client = OkHttpClient.Builder()
+    private val client = com.vesper.assistant.core.config.VesperHttpClient.shared.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
@@ -253,21 +253,19 @@ class OpenAiRealtimeEngine(
                 val name = event.optString("name").trim()
                 val argsJson = event.optString("arguments").ifBlank { "{}" }
                 if (name.isNotEmpty()) {
-                    callbacks?.onToolCall(ToolCallRequest(callId = callId, name = name, argumentsJson = argsJson)) { res ->
-                        val activeWs = webSocket ?: return@onToolCall
-                        val outputEvent = JSONObject().apply {
-                            put("type", "conversation.item.create")
-                            put("item", JSONObject().apply {
-                                put("type", "function_call_output")
-                                put("call_id", res.callId)
-                                put("output", res.resultText)
-                            })
-                        }
-                        val nextResp = JSONObject().put("type", "response.create")
-                        try {
-                            activeWs.send(outputEvent.toString())
-                            activeWs.send(nextResp.toString())
-                        } catch (_: Exception) {
+                    val request = ToolCallRequest(callId = callId, name = name, argumentsJson = argsJson)
+                    if (name == "automate_app_task") {
+                        sendFunctionCallOutput(
+                            callId = callId,
+                            output = """{"status":"started","note":"Automation running on screen. Briefly confirm to user."}"""
+                        )
+                        callbacks?.onToolCall(request) { /* background execution handled by orchestrator */ }
+                    } else {
+                        val replied = AtomicBoolean(false)
+                        callbacks?.onToolCall(request) { res ->
+                            if (replied.compareAndSet(false, true)) {
+                                sendFunctionCallOutput(res.callId, res.resultText)
+                            }
                         }
                     }
                 }
@@ -285,6 +283,17 @@ class OpenAiRealtimeEngine(
                     callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = isAuth))
                 }
             }
+        }
+    }
+
+    private fun sendFunctionCallOutput(callId: String, output: String) {
+        val activeWs = webSocket ?: return
+        val outputEvent = buildFunctionCallOutputJson(callId, output)
+        val nextResp = JSONObject().put("type", "response.create")
+        try {
+            activeWs.send(outputEvent.toString())
+            activeWs.send(nextResp.toString())
+        } catch (_: Exception) {
         }
     }
 
@@ -441,5 +450,15 @@ class OpenAiRealtimeEngine(
         private const val TAG = "OpenAiRealtimeEngine"
         private const val MAX_RECONNECT_ATTEMPTS = 3
         private const val MAX_PAUSED_RECONNECT_ATTEMPTS = 8
+
+        fun buildFunctionCallOutputJson(callId: String, output: String): JSONObject =
+            JSONObject().apply {
+                put("type", "conversation.item.create")
+                put("item", JSONObject().apply {
+                    put("type", "function_call_output")
+                    put("call_id", callId)
+                    put("output", output)
+                })
+            }
     }
 }

@@ -44,11 +44,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class ChatEngine {
 
-    private val baseClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
-        .build()
+    private val baseClient = com.vesper.assistant.core.config.VesperHttpClient.shared
 
     private val activeCall = AtomicReference<Call?>(null)
 
@@ -58,9 +54,9 @@ class ChatEngine {
             AppConfig.MAX_CUSTOM_TIMEOUT_SEC
         )
         return baseClient.newBuilder()
-            .connectTimeout(minOf(clamped, 20).toLong(), TimeUnit.SECONDS)
+            .connectTimeout(6L, TimeUnit.SECONDS)
             .readTimeout(clamped.toLong(), TimeUnit.SECONDS)
-            .writeTimeout(clamped.toLong(), TimeUnit.SECONDS)
+            .writeTimeout(minOf(clamped, 20).toLong(), TimeUnit.SECONDS)
             .build()
     }
 

@@ -3,6 +3,8 @@ package com.vesper.assistant.core.voice_engine
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -11,6 +13,9 @@ import android.media.MediaRecorder
 import android.media.PlaybackParams
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +65,21 @@ class AudioPipeline(
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var previousSpeakerphone: Boolean = false
     private var audioModeConfigured = false
+    private var bluetoothScoStarted = false
+    private var deviceCallbackRegistered = false
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            if (!isReleased.get() && !isCallPaused.get() && audioModeConfigured) {
+                applyPreferredAudioRoute()
+            }
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            if (!isReleased.get() && !isCallPaused.get() && audioModeConfigured) {
+                applyPreferredAudioRoute()
+            }
+        }
+    }
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
@@ -158,10 +178,71 @@ class AudioPipeline(
                 previousAudioMode = manager.mode
                 previousSpeakerphone = manager.isSpeakerphoneOn
                 manager.mode = AudioManager.MODE_IN_COMMUNICATION
-                manager.isSpeakerphoneOn = true
                 audioModeConfigured = true
+                if (!deviceCallbackRegistered) {
+                    manager.registerAudioDeviceCallback(deviceCallback, Handler(Looper.getMainLooper()))
+                    deviceCallbackRegistered = true
+                }
+                applyPreferredAudioRoute()
             }
         } catch (_: Exception) {}
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyPreferredAudioRoute() {
+        val manager = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val available = manager.availableCommunicationDevices
+                val preferredType = pickPreferredCommunicationDeviceType(available.map { it.type })
+                val target = available.firstOrNull { it.type == preferredType }
+                if (target != null) {
+                    manager.setCommunicationDevice(target)
+                } else {
+                    manager.clearCommunicationDevice()
+                    manager.isSpeakerphoneOn = true
+                }
+            } else {
+                val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                val hasBt = outputs.any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                }
+                val hasWired = outputs.any {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+                when {
+                    hasBt -> {
+                        if (!bluetoothScoStarted) {
+                            manager.startBluetoothSco()
+                            manager.isBluetoothScoOn = true
+                            bluetoothScoStarted = true
+                        }
+                        manager.isSpeakerphoneOn = false
+                    }
+                    hasWired -> {
+                        stopLegacySco(manager)
+                        manager.isSpeakerphoneOn = false
+                    }
+                    else -> {
+                        stopLegacySco(manager)
+                        manager.isSpeakerphoneOn = true
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    @Suppress("DEPRECATION")
+    private fun stopLegacySco(manager: AudioManager) {
+        if (!bluetoothScoStarted) return
+        try {
+            manager.isBluetoothScoOn = false
+            manager.stopBluetoothSco()
+        } catch (_: Exception) {}
+        bluetoothScoStarted = false
     }
 
     @Suppress("DEPRECATION")
@@ -169,6 +250,15 @@ class AudioPipeline(
         if (!audioModeConfigured) return
         try {
             audioManager?.let { manager ->
+                if (deviceCallbackRegistered) {
+                    manager.unregisterAudioDeviceCallback(deviceCallback)
+                    deviceCallbackRegistered = false
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    manager.clearCommunicationDevice()
+                } else {
+                    stopLegacySco(manager)
+                }
                 manager.isSpeakerphoneOn = previousSpeakerphone
                 manager.mode = previousAudioMode
             }
@@ -375,6 +465,24 @@ class AudioPipeline(
             }
             val rms = sqrt(sumSq / sampleCount).toFloat()
             return min(1f, rms * 3.8f)
+        }
+
+        /**
+         * Pure priority selector for communication audio devices:
+         * BLE Headset > Bluetooth SCO > USB Headset > Wired Headset > Speaker > Earpiece.
+         */
+        fun pickPreferredCommunicationDeviceType(availableTypes: List<Int>): Int? {
+            if (availableTypes.isEmpty()) return null
+            val priority = listOf(
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            )
+            return priority.firstOrNull { it in availableTypes }
         }
     }
 }

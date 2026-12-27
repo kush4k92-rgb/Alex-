@@ -61,8 +61,17 @@ class VesperNotificationService : NotificationListenerService() {
         val extras = sbn.notification.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
-        val text = bigText.ifEmpty {
-            extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+            ?.lastOrNull()
+            .orEmpty()
+        val messagingText = extractLatestMessagingStyleText(extras)
+        val text = messagingText.ifEmpty {
+            bigText.ifEmpty {
+                textLines.ifEmpty {
+                    extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+                }
+            }
         }
         if (title.isEmpty() && text.isEmpty()) return
 
@@ -118,8 +127,20 @@ class VesperNotificationService : NotificationListenerService() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun extractLatestMessagingStyleText(extras: Bundle): String {
+        return try {
+            val messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES) ?: return ""
+            val last = messages.lastOrNull() as? Bundle ?: return ""
+            last.getCharSequence("text")?.toString()?.trim().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     private fun findQuickReply(notification: Notification): Pair<Notification.Action?, RemoteInput?> {
         val actions = notification.actions ?: return null to null
+        // Prefer standard actions with free-form RemoteInput
         for (action in actions) {
             val inputs = action.remoteInputs ?: continue
             val input = inputs.firstOrNull { it.allowFreeFormInput }
@@ -127,7 +148,20 @@ class VesperNotificationService : NotificationListenerService() {
                 return action to input
             }
         }
-        return null to null
+        // Fallback: wearable extender actions (used by some OEMs & older WhatsApp/Telegram builds)
+        return try {
+            val wearableActions = Notification.WearableExtender(notification).actions
+            for (action in wearableActions) {
+                val inputs = action.remoteInputs ?: continue
+                val input = inputs.firstOrNull { it.allowFreeFormInput }
+                if (input != null && action.actionIntent != null) {
+                    return action to input
+                }
+            }
+            null to null
+        } catch (_: Exception) {
+            null to null
+        }
     }
 
     private fun replyInternal(id: String, replyText: String): Boolean {
@@ -191,6 +225,18 @@ class VesperNotificationService : NotificationListenerService() {
 
         fun replyToNotification(id: String, text: String): Boolean {
             return instance?.replyInternal(id, text) ?: false
+        }
+
+        fun findLatestReplyable(appOrSenderQuery: String): NotificationSnapshot? {
+            val q = appOrSenderQuery.trim()
+            if (q.isEmpty()) return _notifications.value.firstOrNull { it.canReply }
+            return _notifications.value.firstOrNull {
+                it.canReply && (
+                    it.sender.contains(q, ignoreCase = true) ||
+                        it.appName.contains(q, ignoreCase = true) ||
+                        it.packageName.contains(q, ignoreCase = true)
+                    )
+            }
         }
 
         fun dismissNotification(id: String): Boolean {

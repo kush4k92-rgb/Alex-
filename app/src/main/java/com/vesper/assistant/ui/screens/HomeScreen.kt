@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vesper.assistant.R
 import com.vesper.assistant.core.chat_engine.ChatAttachment
+import com.vesper.assistant.core.config.ExecutionMode
 import com.vesper.assistant.core.voice_engine.VoiceCallState
 import com.vesper.assistant.ui.components.DarkGridBackground
 import com.vesper.assistant.ui.components.UnifiedInputBar
@@ -60,6 +61,8 @@ fun HomeScreen(
     onOpenAiHub: () -> Unit,
     onStartVoice: () -> Unit,
     onSendMessage: () -> Unit,
+    executionMode: ExecutionMode = ExecutionMode.FAST,
+    onToggleExecutionMode: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     DarkGridBackground(modifier = modifier) {
@@ -72,7 +75,9 @@ fun HomeScreen(
         ) {
             UnifiedTopBar(
                 onOpenMenu = onOpenMenu,
-                onOpenAiHub = onOpenAiHub
+                onOpenAiHub = onOpenAiHub,
+                executionMode = executionMode,
+                onToggleExecutionMode = onToggleExecutionMode
             )
 
             // Center Stage: Interactive Neon Cyan Orb + READY pill + greeting

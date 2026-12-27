@@ -12,16 +12,28 @@ import com.vesper.assistant.core.chat_engine.ChatMessage
 import com.vesper.assistant.core.chat_engine.ChatRole
 import com.vesper.assistant.core.config.ApiMode
 import com.vesper.assistant.core.config.AppConfig
+import com.vesper.assistant.core.config.BackupManager
+import com.vesper.assistant.core.config.BackupPayload
 import com.vesper.assistant.core.config.ConfigRepository
 import com.vesper.assistant.core.config.ConnectionTestResult
 import com.vesper.assistant.core.config.CustomApiProtocol
 import com.vesper.assistant.core.config.CustomHeader
+import com.vesper.assistant.core.config.DailyUsageSnapshot
+import com.vesper.assistant.core.config.ExecutionMode
 import com.vesper.assistant.core.config.ModelDetectResult
 import com.vesper.assistant.core.config.ModelDetector
 import com.vesper.assistant.core.config.ProviderRouter
 import com.vesper.assistant.core.config.SavedProviderProfile
+import com.vesper.assistant.core.config.UsageTracker
 import com.vesper.assistant.core.config.VoiceProvider
+import com.vesper.assistant.core.license.LicenseManager
+import com.vesper.assistant.core.license.LicenseState
+import com.vesper.assistant.core.memory.MemoryEntry
+import com.vesper.assistant.core.memory.MemoryRepository
+import com.vesper.assistant.core.personas.CustomPersonaRecord
 import com.vesper.assistant.core.personas.PersonaManager
+import com.vesper.assistant.core.personas.PersonaRepository
+import com.vesper.assistant.core.personas.PersonaTone
 import com.vesper.assistant.core.phone_control.DiagnosticsSnapshot
 import com.vesper.assistant.core.phone_control.HandoverRequest
 import com.vesper.assistant.core.phone_control.IntentGuard
@@ -30,9 +42,14 @@ import com.vesper.assistant.core.phone_control.PermissionManager
 import com.vesper.assistant.core.phone_control.PermissionsSummary
 import com.vesper.assistant.core.phone_control.PhoneControlOrchestrator
 import com.vesper.assistant.core.phone_control.VesperControlOverlayService
+import com.vesper.assistant.core.privacy.PrivacyShieldRepository
+import com.vesper.assistant.core.privacy.ShieldedAppItem
 import com.vesper.assistant.core.sessions.SessionMessage
 import com.vesper.assistant.core.sessions.SessionRecord
 import com.vesper.assistant.core.sessions.SessionRepository
+import com.vesper.assistant.core.updater.AppUpdateChecker
+import com.vesper.assistant.core.updater.UpdateCheckResult
+import com.vesper.assistant.core.updater.UpdateManifest
 import com.vesper.assistant.core.voice_engine.TranscriptRole
 import com.vesper.assistant.core.voice_engine.VoiceCallState
 import com.vesper.assistant.core.voice_engine.VoiceSessionController
@@ -63,6 +80,11 @@ sealed interface VesperScreen {
     data object VoiceStudio : VesperScreen
     data object CustomApp : VesperScreen
     data object Permissions : VesperScreen
+    data object PrivacyShield : VesperScreen
+    data object Memory : VesperScreen
+    data object PersonaBuilder : VesperScreen
+    data object License : VesperScreen
+    data object Onboarding : VesperScreen
 }
 
 class VesperViewModel(application: Application) : AndroidViewModel(application) {
@@ -70,6 +92,12 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     private val appContext = application.applicationContext
     val configRepository = ConfigRepository(appContext)
     val sessionRepository = SessionRepository(appContext)
+    val memoryRepository = MemoryRepository(appContext)
+    val personaRepository = PersonaRepository(appContext)
+    val privacyShieldRepository = PrivacyShieldRepository.getInstance(appContext)
+    val usageTracker = UsageTracker.getInstance(appContext)
+    val licenseManager = LicenseManager(appContext)
+    val updateChecker = AppUpdateChecker(appContext)
     val providerRouter = ProviderRouter()
     private val chatEngine = ChatEngine()
     val phoneControlOrchestrator = PhoneControlOrchestrator.getInstance(appContext)
@@ -81,6 +109,11 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
 
     val config: StateFlow<AppConfig> = configRepository.config
     val sessions: StateFlow<List<SessionRecord>> = sessionRepository.sessions
+    val memories: StateFlow<List<MemoryEntry>> = memoryRepository.memories
+    val customPersonas: StateFlow<List<CustomPersonaRecord>> = personaRepository.customPersonas
+    val protectedPackages: StateFlow<Set<String>> = privacyShieldRepository.protectedPackages
+    val dailyUsage: StateFlow<DailyUsageSnapshot> = usageTracker.usage
+    val licenseState: StateFlow<LicenseState> = licenseManager.state
     val callState: StateFlow<VoiceCallState> = voiceController.callState
     val inputAmplitude: StateFlow<Float> = voiceController.inputAmplitude
     val outputAmplitude: StateFlow<Float> = voiceController.outputAmplitude
@@ -89,7 +122,9 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     val voiceFailoverNotice: StateFlow<String?> = voiceController.failoverNotice
     val previewState: StateFlow<PreviewState> = voiceController.previewPlayer.state
 
-    private val _currentScreen = MutableStateFlow<VesperScreen>(VesperScreen.Home)
+    private val _currentScreen = MutableStateFlow<VesperScreen>(
+        if (configRepository.config.value.hasCompletedOnboarding) VesperScreen.Home else VesperScreen.Onboarding
+    )
     val currentScreen: StateFlow<VesperScreen> = _currentScreen.asStateFlow()
 
     private var returnScreenBeforeVoice: VesperScreen = VesperScreen.Home
@@ -151,14 +186,50 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     val pendingHandover: StateFlow<HandoverRequest?> = VesperControlOverlayService.inAppHandover
     val diagnosticsSnapshot: StateFlow<DiagnosticsSnapshot> = phoneControlOrchestrator.diagnostics
 
+    private val _shieldApps = MutableStateFlow<List<ShieldedAppItem>>(emptyList())
+    val shieldApps: StateFlow<List<ShieldedAppItem>> = _shieldApps.asStateFlow()
+
+    private val _showBackupDialog = MutableStateFlow(false)
+    val showBackupDialog: StateFlow<Boolean> = _showBackupDialog.asStateFlow()
+    private val _backupStatusMessage = MutableStateFlow<String?>(null)
+    val backupStatusMessage: StateFlow<String?> = _backupStatusMessage.asStateFlow()
+    private val _backupStatusIsError = MutableStateFlow(false)
+    val backupStatusIsError: StateFlow<Boolean> = _backupStatusIsError.asStateFlow()
+
+    private val _licenseStatusMessage = MutableStateFlow<String?>(null)
+    val licenseStatusMessage: StateFlow<String?> = _licenseStatusMessage.asStateFlow()
+    private val _licenseStatusIsError = MutableStateFlow(false)
+    val licenseStatusIsError: StateFlow<Boolean> = _licenseStatusIsError.asStateFlow()
+    private val _isActivatingLicense = MutableStateFlow(false)
+    val isActivatingLicense: StateFlow<Boolean> = _isActivatingLicense.asStateFlow()
+
+    private val _availableUpdate = MutableStateFlow<UpdateManifest?>(null)
+    val availableUpdate: StateFlow<UpdateManifest?> = _availableUpdate.asStateFlow()
+    private val _isDownloadingUpdate = MutableStateFlow(false)
+    val isDownloadingUpdate: StateFlow<Boolean> = _isDownloadingUpdate.asStateFlow()
+    private val _updateProgress = MutableStateFlow(0f)
+    val updateProgress: StateFlow<Float> = _updateProgress.asStateFlow()
+    private val _updateErrorMessage = MutableStateFlow<String?>(null)
+    val updateErrorMessage: StateFlow<String?> = _updateErrorMessage.asStateFlow()
+
     private var lastDeletedProvider: Pair<SavedProviderProfile, String>? = null
     private var lastDeletedSessions: List<SessionRecord> = emptyList()
     private var lastHandledVoicePrompt: String = ""
     private var chatJob: Job? = null
     private var noticeDismissJob: Job? = null
     private var lastSentAttachment: ChatAttachment? = null
+    private var returnToOnboardingAfterSetup: Boolean = false
 
     init {
+        voiceController.setMemoriesProvider {
+            memoryRepository.promptMemories(config.value.memoryEnabled)
+        }
+        voiceController.setPersonaResolver { id ->
+            personaRepository.findPersonaProfile(id)
+        }
+        if (configRepository.config.value.floatingTriggerEnabled) {
+            VesperControlOverlayService.setQuickTriggerEnabled(appContext, true)
+        }
         voiceController.setOnExternalEndCall {
             viewModelScope.launch {
                 endActiveVoiceSession()
@@ -307,17 +378,23 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             current != VesperScreen.AiProvider &&
             current != VesperScreen.VoiceStudio &&
             current != VesperScreen.CustomApp &&
-            current != VesperScreen.Permissions
+            current != VesperScreen.Permissions &&
+            current != VesperScreen.PrivacyShield &&
+            current != VesperScreen.Memory &&
+            current != VesperScreen.PersonaBuilder &&
+            current != VesperScreen.License
         ) {
             returnScreenBeforeSettings = current
         }
         _providerStatusMessage.value = null
+        usageTracker.refreshIfNewDay()
         _currentScreen.value = VesperScreen.Settings
     }
 
     fun openAiHub() {
         _isMenuOpen.value = false
         _providerStatusMessage.value = null
+        usageTracker.refreshIfNewDay()
         _currentScreen.value = VesperScreen.AiHub
     }
 
@@ -330,7 +407,9 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     fun openPermissions() {
         _isMenuOpen.value = false
         val current = _currentScreen.value
-        if (current != VesperScreen.CustomApp && current != VesperScreen.Permissions && current != VesperScreen.Settings) {
+        if (current == VesperScreen.Onboarding) {
+            returnToOnboardingAfterSetup = true
+        } else if (current != VesperScreen.CustomApp && current != VesperScreen.Permissions && current != VesperScreen.Settings) {
             returnScreenBeforeSettings = current
         }
         refreshPermissions()
@@ -338,7 +417,26 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         _currentScreen.value = VesperScreen.Permissions
     }
 
-    fun openAiProvider() {
+    fun openPrivacyShield() {
+        refreshShieldApps()
+        _currentScreen.value = VesperScreen.PrivacyShield
+    }
+
+    fun openMemory() {
+        _currentScreen.value = VesperScreen.Memory
+    }
+
+    fun openPersonaBuilder() {
+        _currentScreen.value = VesperScreen.PersonaBuilder
+    }
+
+    fun openLicense() {
+        _licenseStatusMessage.value = null
+        _currentScreen.value = VesperScreen.License
+    }
+
+    fun openAiProvider(fromOnboarding: Boolean = false) {
+        returnToOnboardingAfterSetup = fromOnboarding
         _providerStatusMessage.value = null
         _currentScreen.value = VesperScreen.AiProvider
     }
@@ -347,19 +445,282 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         _currentScreen.value = VesperScreen.VoiceStudio
     }
 
+    fun completeOnboarding() {
+        returnToOnboardingAfterSetup = false
+        configRepository.setOnboardingCompleted(true)
+        _currentScreen.value = VesperScreen.Home
+    }
+
+    fun toggleExecutionMode() {
+        val next = if (config.value.executionMode == ExecutionMode.FAST) ExecutionMode.BG else ExecutionMode.FAST
+        configRepository.setExecutionMode(next)
+        showChatFailoverNotice("Switched to ${next.label} mode")
+    }
+
+    fun setExecutionMode(mode: ExecutionMode) {
+        configRepository.setExecutionMode(mode)
+    }
+
+    fun setFloatingTriggerEnabled(enabled: Boolean) {
+        if (enabled && !android.provider.Settings.canDrawOverlays(appContext)) {
+            showChatFailoverNotice("Grant Overlay permission in Permissions first.")
+            openPermissions()
+            return
+        }
+        configRepository.setFloatingTriggerEnabled(enabled)
+        VesperControlOverlayService.setQuickTriggerEnabled(appContext, enabled)
+    }
+
+    fun setVisionDailyCap(cap: Int) {
+        configRepository.setVisionDailyCap(cap)
+    }
+
+    fun refreshShieldApps() {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) { privacyShieldRepository.loadInstalledAppsList() }
+            _shieldApps.value = loaded
+        }
+    }
+
+    fun toggleProtectedApp(packageName: String, protected: Boolean) {
+        privacyShieldRepository.setAppProtected(packageName, protected)
+    }
+
+    fun setMemoryEnabled(enabled: Boolean) {
+        configRepository.setMemoryEnabled(enabled)
+    }
+
+    fun addMemory(text: String) {
+        memoryRepository.addOrUpdate(text, category = "Manual")
+    }
+
+    fun editMemory(id: String, newText: String) {
+        memoryRepository.edit(id, newText)
+    }
+
+    fun deleteMemory(id: String) {
+        memoryRepository.delete(id)
+    }
+
+    fun clearAllMemories() {
+        memoryRepository.clearAll()
+    }
+
+    fun saveCustomPersona(
+        id: String?,
+        name: String,
+        roleTitle: String,
+        tone: PersonaTone,
+        instructions: String
+    ) {
+        personaRepository.saveCustomPersona(id, name, roleTitle, tone, instructions)
+    }
+
+    fun deleteCustomPersona(id: String) {
+        personaRepository.deleteCustomPersona(id)
+    }
+
+    fun openBackupDialog() {
+        _backupStatusMessage.value = null
+        _showBackupDialog.value = true
+    }
+
+    fun dismissBackupDialog() {
+        _showBackupDialog.value = false
+    }
+
+    fun buildEncryptedBackup(password: String, includeApiKeys: Boolean): Result<String> {
+        return try {
+            val cfg = config.value
+            val keysMap = if (includeApiKeys) {
+                buildMap {
+                    cfg.savedProviders.forEach { p ->
+                        val k = configRepository.getSavedProviderApiKey(p.id)
+                        if (k.isNotBlank()) put(p.id, k)
+                    }
+                }
+            } else emptyMap()
+            val payload = BackupPayload(
+                includeApiKeys = includeApiKeys,
+                configJson = BackupManager.buildConfigJson(cfg),
+                providersJson = BackupManager.buildProvidersJson(cfg.savedProviders),
+                customPersonasJson = personaRepository.exportJson(),
+                memoriesJson = memoryRepository.exportJson(),
+                privacyShieldPackages = privacyShieldRepository.protectedPackages.value,
+                apiKeysMap = keysMap
+            )
+            Result.success(BackupManager.encryptPayload(payload, password))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun exportBackupToUri(uri: Uri, password: String, includeApiKeys: Boolean) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                buildEncryptedBackup(password, includeApiKeys).mapCatching { encrypted ->
+                    val out = appContext.contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Unable to open destination file.")
+                    out.use { it.write(encrypted.toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            if (result.isSuccess) {
+                _backupStatusIsError.value = false
+                _backupStatusMessage.value = "Encrypted backup saved."
+            } else {
+                _backupStatusIsError.value = true
+                _backupStatusMessage.value = result.exceptionOrNull()?.message ?: "Export failed."
+            }
+        }
+    }
+
+    fun importBackupFromUri(uri: Uri, password: String) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val raw = appContext.contentResolver.openInputStream(uri)
+                        ?.use { it.readBytes().toString(Charsets.UTF_8) }
+                        ?: throw IllegalStateException("Unable to read backup file.")
+                    val payload = BackupManager.decryptPayload(raw, password)
+
+                    // Apply preferences
+                    payload.configJson.let { obj ->
+                        if (obj.has("selectedVoiceId")) configRepository.setSelectedVoice(obj.optString("selectedVoiceId"))
+                        if (obj.has("outputVolume")) configRepository.setOutputVolume(obj.optDouble("outputVolume", 1.0).toFloat())
+                        if (obj.has("speechSpeed")) configRepository.setSpeechSpeed(obj.optDouble("speechSpeed", 1.0).toFloat())
+                        if (obj.has("executionMode")) configRepository.setExecutionMode(ExecutionMode.fromId(obj.optString("executionMode")))
+                        if (obj.has("visionDailyCap")) configRepository.setVisionDailyCap(obj.optInt("visionDailyCap", 40))
+                        if (obj.has("memoryEnabled")) configRepository.setMemoryEnabled(obj.optBoolean("memoryEnabled", true))
+                    }
+
+                    // Restore custom personas & memories & privacy shield
+                    personaRepository.importJson(payload.customPersonasJson)
+                    memoryRepository.importJson(payload.memoriesJson)
+                    if (payload.privacyShieldPackages.isNotEmpty()) {
+                        privacyShieldRepository.replaceProtectedPackages(payload.privacyShieldPackages)
+                    }
+
+                    // Restore providers (with optional keys)
+                    val restoredProviders = BackupManager.parseProvidersJson(payload.providersJson)
+                    restoredProviders.forEach { profile ->
+                        val key = payload.apiKeysMap[profile.id].orEmpty()
+                        configRepository.upsertSavedProvider(profile, key, clearKeyIfBlank = false)
+                    }
+                    restoredProviders.size
+                }
+            }
+            if (result.isSuccess) {
+                _backupStatusIsError.value = false
+                _backupStatusMessage.value = "Restored backup (${result.getOrNull() ?: 0} providers)."
+            } else {
+                _backupStatusIsError.value = true
+                _backupStatusMessage.value = result.exceptionOrNull()?.message ?: "Restore failed."
+            }
+        }
+    }
+
+    fun activateLicense(rawKey: String) {
+        _isActivatingLicense.value = true
+        _licenseStatusMessage.value = null
+        viewModelScope.launch {
+            val res = licenseManager.activate(rawKey)
+            _isActivatingLicense.value = false
+            if (res.isSuccess) {
+                _licenseStatusIsError.value = false
+                _licenseStatusMessage.value = "Pro license activated."
+            } else {
+                _licenseStatusIsError.value = true
+                _licenseStatusMessage.value = res.exceptionOrNull()?.message ?: "Invalid license key."
+            }
+        }
+    }
+
+    fun deactivateLicense() {
+        licenseManager.deactivate()
+        _licenseStatusIsError.value = false
+        _licenseStatusMessage.value = "License deactivated."
+    }
+
+    fun checkForUpdates() {
+        viewModelScope.launch {
+            _updateErrorMessage.value = null
+            when (val res = updateChecker.checkForUpdates()) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    _availableUpdate.value = res.manifest
+                }
+                UpdateCheckResult.UpToDate -> {
+                    showChatFailoverNotice("You're on the latest version (v${com.vesper.assistant.BuildConfig.VERSION_NAME}).")
+                }
+                is UpdateCheckResult.NotConfigured -> {
+                    showChatFailoverNotice("VESPER v${res.currentVersion} is installed.")
+                }
+                is UpdateCheckResult.Error -> {
+                    showChatFailoverNotice(res.message)
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val manifest = _availableUpdate.value ?: return
+        _isDownloadingUpdate.value = true
+        _updateProgress.value = 0f
+        _updateErrorMessage.value = null
+        viewModelScope.launch {
+            val fileRes = updateChecker.downloadAndVerifyApk(manifest) { p ->
+                _updateProgress.value = p
+            }
+            _isDownloadingUpdate.value = false
+            val file = fileRes.getOrElse {
+                _updateErrorMessage.value = it.message ?: "Download failed."
+                return@launch
+            }
+            val installRes = updateChecker.launchInstaller(file)
+            if (installRes.isFailure) {
+                _updateErrorMessage.value = installRes.exceptionOrNull()?.message
+            } else {
+                _availableUpdate.value = null
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _availableUpdate.value = null
+        _updateErrorMessage.value = null
+    }
+
     fun navigateBack() {
         when (_currentScreen.value) {
             VesperScreen.Permissions -> {
                 refreshPermissions()
+                if (returnToOnboardingAfterSetup) {
+                    returnToOnboardingAfterSetup = false
+                    _currentScreen.value = VesperScreen.Onboarding
+                } else {
+                    _currentScreen.value = VesperScreen.CustomApp
+                }
+            }
+            VesperScreen.PrivacyShield -> {
                 _currentScreen.value = VesperScreen.CustomApp
             }
             VesperScreen.CustomApp -> {
                 _currentScreen.value = VesperScreen.Settings
             }
+            VesperScreen.Memory, VesperScreen.License -> {
+                _currentScreen.value = VesperScreen.Settings
+            }
+            VesperScreen.PersonaBuilder -> {
+                _currentScreen.value = VesperScreen.AiHub
+            }
             VesperScreen.AiProvider -> {
                 _editingProfile.value = null
                 _editingApiKey.value = ""
-                _currentScreen.value = VesperScreen.AiHub
+                if (returnToOnboardingAfterSetup) {
+                    returnToOnboardingAfterSetup = false
+                    _currentScreen.value = VesperScreen.Onboarding
+                } else {
+                    _currentScreen.value = VesperScreen.AiHub
+                }
             }
             VesperScreen.VoiceStudio -> {
                 voiceController.stopPreview()
@@ -374,6 +735,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             VesperScreen.ActiveVoice -> {
                 endActiveVoiceSession()
             }
+            VesperScreen.Onboarding -> Unit
             VesperScreen.Chat, VesperScreen.Home -> {
                 if (_isMenuOpen.value) _isMenuOpen.value = false
             }
@@ -620,11 +982,18 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         val cfg = config.value
         val primaryProfile = activeCandidates.first()
         val voice = VoiceRegistry.findById(cfg.selectedVoiceId)
-        val persona = PersonaManager.findById(primaryProfile.personaId)
+        val persona = personaRepository.findPersonaProfile(primaryProfile.personaId)
+        val lastUserText = historySnapshot.lastOrNull { it.role == ChatRole.USER }?.text.orEmpty()
+        if (cfg.memoryEnabled && lastUserText.isNotBlank()) {
+            memoryRepository.maybeExtractFromUserMessage(lastUserText)
+        }
+        val activeMemories = memoryRepository.promptMemories(cfg.memoryEnabled)
+        usageTracker.recordChatRequest()
         val systemInstruction = PersonaManager.buildSystemInstruction(
             persona = persona,
             voice = voice,
-            isVoiceMode = false
+            isVoiceMode = false,
+            userMemories = activeMemories
         )
         val totalTimeoutMs = (activeCandidates.size.coerceAtLeast(1) * 45_000L).coerceAtMost(120_000L)
 
@@ -733,7 +1102,8 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun endActiveVoiceSession() {
-        val (entries, _) = voiceController.endSession()
+        val (entries, durationSec) = voiceController.endSession()
+        usageTracker.recordVoiceDurationSeconds(durationSec)
         if (entries.isNotEmpty()) {
             ensureSessionStarted()
             val mapped = entries.map {

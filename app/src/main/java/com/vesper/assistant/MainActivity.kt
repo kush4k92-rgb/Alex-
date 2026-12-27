@@ -1,6 +1,7 @@
 package com.vesper.assistant
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -22,7 +23,11 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
@@ -32,16 +37,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vesper.assistant.core.triggers.VesperAssistActivity
 import com.vesper.assistant.ui.VesperScreen
 import com.vesper.assistant.ui.VesperViewModel
 import com.vesper.assistant.ui.components.MenuDrawer
+import com.vesper.assistant.ui.components.UpdateDialog
 import com.vesper.assistant.ui.screens.ActiveVoiceScreen
 import com.vesper.assistant.ui.screens.AiHubScreen
 import com.vesper.assistant.ui.screens.AiProviderScreen
+import com.vesper.assistant.ui.screens.BackupRestoreDialog
 import com.vesper.assistant.ui.screens.ChatView
 import com.vesper.assistant.ui.screens.CustomAppScreen
 import com.vesper.assistant.ui.screens.HomeScreen
+import com.vesper.assistant.ui.screens.LicenseScreen
+import com.vesper.assistant.ui.screens.MemoryScreen
+import com.vesper.assistant.ui.screens.OnboardingScreen
 import com.vesper.assistant.ui.screens.PermissionsScreen
+import com.vesper.assistant.ui.screens.PersonaBuilderScreen
+import com.vesper.assistant.ui.screens.PrivacyShieldScreen
 import com.vesper.assistant.ui.screens.SettingsScreen
 import com.vesper.assistant.ui.screens.VoiceStudioScreen
 import com.vesper.assistant.ui.theme.CoolGrey
@@ -54,6 +67,7 @@ import com.vesper.assistant.ui.theme.VesperTheme
 class MainActivity : ComponentActivity() {
 
     private val viewModel: VesperViewModel by viewModels()
+    private val pendingVoiceTrigger = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -74,22 +88,50 @@ class MainActivity : ComponentActivity() {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
+        handleIncomingIntent(intent)
         setContent {
             VesperTheme {
-                VesperApp(viewModel = viewModel)
+                VesperApp(
+                    viewModel = viewModel,
+                    pendingVoiceTrigger = pendingVoiceTrigger.value,
+                    onVoiceTriggerHandled = { pendingVoiceTrigger.value = false }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(VesperAssistActivity.EXTRA_START_VOICE_DIRECT, false) == true) {
+            intent.removeExtra(VesperAssistActivity.EXTRA_START_VOICE_DIRECT)
+            pendingVoiceTrigger.value = true
         }
     }
 }
 
 @Composable
-private fun VesperApp(viewModel: VesperViewModel) {
+private fun VesperApp(
+    viewModel: VesperViewModel,
+    pendingVoiceTrigger: Boolean = false,
+    onVoiceTriggerHandled: () -> Unit = {}
+) {
     val context = LocalContext.current
 
     val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
     val isMenuOpen by viewModel.isMenuOpen.collectAsStateWithLifecycle()
     val config by viewModel.config.collectAsStateWithLifecycle()
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
+    val customPersonas by viewModel.customPersonas.collectAsStateWithLifecycle()
+    val protectedPackages by viewModel.protectedPackages.collectAsStateWithLifecycle()
+    val shieldApps by viewModel.shieldApps.collectAsStateWithLifecycle()
+    val dailyUsage by viewModel.dailyUsage.collectAsStateWithLifecycle()
+    val licenseState by viewModel.licenseState.collectAsStateWithLifecycle()
     val activeSessionId by viewModel.activeSessionId.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val inputText by viewModel.inputText.collectAsStateWithLifecycle()
@@ -119,6 +161,22 @@ private fun VesperApp(viewModel: VesperViewModel) {
     val pendingHandover by viewModel.pendingHandover.collectAsStateWithLifecycle()
     val diagnosticsSnapshot by viewModel.diagnosticsSnapshot.collectAsStateWithLifecycle()
 
+    val showBackupDialog by viewModel.showBackupDialog.collectAsStateWithLifecycle()
+    val backupStatusMessage by viewModel.backupStatusMessage.collectAsStateWithLifecycle()
+    val backupStatusIsError by viewModel.backupStatusIsError.collectAsStateWithLifecycle()
+
+    val licenseStatusMessage by viewModel.licenseStatusMessage.collectAsStateWithLifecycle()
+    val licenseStatusIsError by viewModel.licenseStatusIsError.collectAsStateWithLifecycle()
+    val isActivatingLicense by viewModel.isActivatingLicense.collectAsStateWithLifecycle()
+
+    val availableUpdate by viewModel.availableUpdate.collectAsStateWithLifecycle()
+    val isDownloadingUpdate by viewModel.isDownloadingUpdate.collectAsStateWithLifecycle()
+    val updateProgress by viewModel.updateProgress.collectAsStateWithLifecycle()
+    val updateErrorMessage by viewModel.updateErrorMessage.collectAsStateWithLifecycle()
+
+    var pendingBackupPassword by remember { mutableStateOf("") }
+    var pendingBackupIncludeKeys by remember { mutableStateOf(false) }
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -135,6 +193,22 @@ private fun VesperApp(viewModel: VesperViewModel) {
         }
     }
 
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportBackupToUri(uri, pendingBackupPassword, pendingBackupIncludeKeys)
+        }
+    }
+
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importBackupFromUri(uri, pendingBackupPassword)
+        }
+    }
+
     val requestVoiceStart: () -> Unit = {
         val hasMic = ContextCompat.checkSelfPermission(
             context,
@@ -147,11 +221,21 @@ private fun VesperApp(viewModel: VesperViewModel) {
         }
     }
 
+    LaunchedEffect(pendingVoiceTrigger) {
+        if (pendingVoiceTrigger) {
+            onVoiceTriggerHandled()
+            if (currentScreen == VesperScreen.Onboarding) {
+                viewModel.completeOnboarding()
+            }
+            requestVoiceStart()
+        }
+    }
+
     val openAttachmentPicker: () -> Unit = {
         documentPickerLauncher.launch(arrayOf("image/*", "text/*", "application/pdf"))
     }
 
-    BackHandler(enabled = isMenuOpen || currentScreen != VesperScreen.Home) {
+    BackHandler(enabled = isMenuOpen || (currentScreen != VesperScreen.Home && currentScreen != VesperScreen.Onboarding)) {
         if (isMenuOpen) {
             viewModel.setMenuOpen(false)
         } else if (currentScreen == VesperScreen.Chat) {
@@ -168,6 +252,19 @@ private fun VesperApp(viewModel: VesperViewModel) {
             label = "vesper_screen"
         ) { screen ->
             when (screen) {
+                VesperScreen.Onboarding -> OnboardingScreen(
+                    config = config,
+                    permissionsSummary = permissionsSummary,
+                    previewState = previewState,
+                    onOpenAiProvider = { viewModel.openAiProvider(fromOnboarding = true) },
+                    onSelectVoice = viewModel::selectVoice,
+                    onPreviewVoice = viewModel::previewVoice,
+                    onStopPreview = viewModel::stopPreview,
+                    onSelectExecutionMode = viewModel::setExecutionMode,
+                    onOpenPermissions = viewModel::openPermissions,
+                    onComplete = viewModel::completeOnboarding
+                )
+
                 VesperScreen.Home -> HomeScreen(
                     inputText = inputText,
                     onInputChange = viewModel::updateInputText,
@@ -177,7 +274,9 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onOpenMenu = { viewModel.setMenuOpen(true) },
                     onOpenAiHub = viewModel::openSettings,
                     onStartVoice = requestVoiceStart,
-                    onSendMessage = viewModel::sendMessage
+                    onSendMessage = viewModel::sendMessage,
+                    executionMode = config.executionMode,
+                    onToggleExecutionMode = viewModel::toggleExecutionMode
                 )
 
                 VesperScreen.Chat -> ChatView(
@@ -195,7 +294,9 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onRetryMessage = viewModel::retryLastMessage,
                     failoverNotice = chatFailoverNotice,
                     showPermissionsShortcut = showPermissionsShortcut,
-                    onOpenPermissions = viewModel::openPermissions
+                    onOpenPermissions = viewModel::openPermissions,
+                    executionMode = config.executionMode,
+                    onToggleExecutionMode = viewModel::toggleExecutionMode
                 )
 
                 VesperScreen.ActiveVoice -> ActiveVoiceScreen(
@@ -211,18 +312,34 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onRetry = requestVoiceStart,
                     onVolumeChange = viewModel::setOutputVolume,
                     onSpeedChange = viewModel::setSpeechSpeed,
-                    failoverNotice = voiceFailoverNotice
+                    failoverNotice = voiceFailoverNotice,
+                    executionMode = config.executionMode,
+                    onToggleExecutionMode = viewModel::toggleExecutionMode
                 )
 
                 VesperScreen.Settings -> SettingsScreen(
+                    memoryCount = memories.size,
+                    memoryEnabled = config.memoryEnabled,
+                    licenseLabel = licenseState.tier.displayLabel,
+                    appVersionName = BuildConfig.VERSION_NAME,
                     onOpenAiHub = viewModel::openAiHub,
                     onOpenCustomApp = viewModel::openCustomApp,
+                    onOpenMemory = viewModel::openMemory,
+                    onOpenBackupRestore = viewModel::openBackupDialog,
+                    onOpenLicense = viewModel::openLicense,
+                    onCheckForUpdates = viewModel::checkForUpdates,
                     onBack = viewModel::navigateBack
                 )
 
                 VesperScreen.CustomApp -> CustomAppScreen(
                     permissionsSummary = permissionsSummary,
                     diagnostics = diagnosticsSnapshot,
+                    executionMode = config.executionMode,
+                    protectedAppsCount = protectedPackages.size,
+                    floatingTriggerEnabled = config.floatingTriggerEnabled,
+                    onSelectExecutionMode = viewModel::setExecutionMode,
+                    onOpenPrivacyShield = viewModel::openPrivacyShield,
+                    onToggleFloatingTrigger = viewModel::setFloatingTriggerEnabled,
                     onRefreshDiagnostics = viewModel::refreshDiagnostics,
                     onOpenPermissions = viewModel::openPermissions,
                     onBack = viewModel::navigateBack
@@ -234,9 +351,50 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onBack = viewModel::navigateBack
                 )
 
+                VesperScreen.PrivacyShield -> PrivacyShieldScreen(
+                    apps = shieldApps,
+                    protectedPackages = protectedPackages,
+                    onRefreshApps = viewModel::refreshShieldApps,
+                    onToggleApp = viewModel::toggleProtectedApp,
+                    onBack = viewModel::navigateBack
+                )
+
+                VesperScreen.Memory -> MemoryScreen(
+                    memories = memories,
+                    memoryEnabled = config.memoryEnabled,
+                    onToggleMemoryEnabled = viewModel::setMemoryEnabled,
+                    onAddMemory = viewModel::addMemory,
+                    onEditMemory = viewModel::editMemory,
+                    onDeleteMemory = viewModel::deleteMemory,
+                    onClearAll = viewModel::clearAllMemories,
+                    onBack = viewModel::navigateBack
+                )
+
+                VesperScreen.PersonaBuilder -> PersonaBuilderScreen(
+                    customPersonas = customPersonas,
+                    onSavePersona = viewModel::saveCustomPersona,
+                    onDeletePersona = viewModel::deleteCustomPersona,
+                    onBack = viewModel::navigateBack
+                )
+
+                VesperScreen.License -> LicenseScreen(
+                    licenseState = licenseState,
+                    statusMessage = licenseStatusMessage,
+                    statusIsError = licenseStatusIsError,
+                    isActivating = isActivatingLicense,
+                    deviceFingerprint = viewModel.licenseManager.deviceFingerprintHash(),
+                    onActivate = viewModel::activateLicense,
+                    onDeactivate = viewModel::deactivateLicense,
+                    onBack = viewModel::navigateBack
+                )
+
                 VesperScreen.AiHub -> AiHubScreen(
-                    onOpenAiProvider = viewModel::openAiProvider,
+                    usage = dailyUsage,
+                    visionDailyCap = config.visionDailyCap,
+                    onSelectVisionCap = viewModel::setVisionDailyCap,
+                    onOpenAiProvider = { viewModel.openAiProvider(fromOnboarding = false) },
                     onOpenVoiceStudio = viewModel::openVoiceStudio,
+                    onOpenPersonas = viewModel::openPersonaBuilder,
                     onBack = viewModel::navigateBack
                 )
 
@@ -273,6 +431,34 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onBack = viewModel::navigateBack
                 )
             }
+        }
+
+        if (showBackupDialog) {
+            BackupRestoreDialog(
+                statusMessage = backupStatusMessage,
+                statusIsError = backupStatusIsError,
+                onExportClick = { pwd, includeKeys ->
+                    pendingBackupPassword = pwd
+                    pendingBackupIncludeKeys = includeKeys
+                    backupExportLauncher.launch("vesper-backup.vesper")
+                },
+                onImportClick = { pwd ->
+                    pendingBackupPassword = pwd
+                    backupImportLauncher.launch(arrayOf("*/*"))
+                },
+                onDismiss = viewModel::dismissBackupDialog
+            )
+        }
+
+        availableUpdate?.let { manifest ->
+            UpdateDialog(
+                manifest = manifest,
+                isDownloading = isDownloadingUpdate,
+                progress = updateProgress,
+                errorMessage = updateErrorMessage,
+                onDownloadAndInstall = viewModel::downloadAndInstallUpdate,
+                onDismiss = viewModel::dismissUpdateDialog
+            )
         }
 
         // Slide-Out Menu Drawer overlay

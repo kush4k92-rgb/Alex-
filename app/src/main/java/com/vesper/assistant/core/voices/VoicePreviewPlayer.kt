@@ -6,6 +6,10 @@ import android.media.AudioTrack
 import android.util.Base64
 import android.util.Log
 import com.vesper.assistant.core.config.ApiMode
+import com.vesper.assistant.core.config.CustomApiProtocol
+import com.vesper.assistant.core.config.ProviderRouter
+import com.vesper.assistant.core.config.SavedProviderProfile
+import com.vesper.assistant.core.config.VesperHttpClient
 import com.vesper.assistant.core.config.VoiceProvider
 import com.vesper.assistant.core.voice_engine.AudioPipeline
 import kotlinx.coroutines.CancellationException
@@ -22,13 +26,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 
 sealed interface PreviewState {
     data object Idle : PreviewState
@@ -39,15 +41,13 @@ sealed interface PreviewState {
 
 /**
  * Fetches and plays real AI API voice samples for all 10 voices in Voice Studio.
- * Zero system TTS fallback.
+ * Supports Direct API (Gemini/OpenAI) AND Custom API OpenAI-compatible /audio/speech endpoints
+ * with automatic fallback across saved voice-capable providers via ProviderRouter.
+ * Strictly zero system TTS fallback.
  */
 class VoicePreviewPlayer {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
-
+    private val client = VesperHttpClient.withReadTimeout(20)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var previewJob: Job? = null
     private var activeTrack: AudioTrack? = null
@@ -55,6 +55,9 @@ class VoicePreviewPlayer {
     private val _state = MutableStateFlow<PreviewState>(PreviewState.Idle)
     val state: StateFlow<PreviewState> = _state.asStateFlow()
 
+    /**
+     * Legacy entry-point preserved for direct callers.
+     */
     fun preview(
         voice: VoiceProfile,
         apiMode: ApiMode,
@@ -62,22 +65,33 @@ class VoicePreviewPlayer {
         customBaseUrl: String,
         apiKey: String
     ) {
-        val trimmedKey = apiKey.trim()
-        if (trimmedKey.isEmpty()) {
-            _state.value = PreviewState.Error(
-                voice.id,
-                "Add your ${provider.displayName} API key in AI Provider first."
-            )
-            return
-        }
-        if (!provider.supportsLiveVoice) {
-            _state.value = PreviewState.Error(
-                voice.id,
-                "Select Google Gemini or OpenAI in AI Provider to preview voices."
-            )
-            return
-        }
+        val synthetic = SavedProviderProfile(
+            id = "preview_direct",
+            apiMode = apiMode,
+            displayName = if (apiMode == ApiMode.DIRECT) provider.displayName else "Custom API",
+            directProvider = provider,
+            baseUrl = customBaseUrl,
+            modelId = if (apiMode == ApiMode.DIRECT) provider.defaultVoiceModel else "gpt-4o-mini-tts",
+            hasApiKey = apiKey.isNotBlank()
+        )
+        previewWithFailover(
+            voice = voice,
+            candidates = listOf(synthetic),
+            resolveApiKey = { apiKey }
+        )
+    }
 
+    /**
+     * Resolves an AI audio preview across all saved providers ordered by ProviderRouter.
+     * Supports Gemini TTS, OpenAI /audio/speech, and Custom API OpenAI-compatible /audio/speech
+     * or custom voice endpoint override.
+     */
+    fun previewWithFailover(
+        voice: VoiceProfile,
+        candidates: List<SavedProviderProfile>,
+        resolveApiKey: (SavedProviderProfile) -> String,
+        router: ProviderRouter? = null
+    ) {
         val current = _state.value
         if ((current is PreviewState.Loading && current.voiceId == voice.id) ||
             (current is PreviewState.Playing && current.voiceId == voice.id)
@@ -86,54 +100,82 @@ class VoicePreviewPlayer {
             return
         }
 
+        val ordered = if (router != null) {
+            router.buildVoiceCandidates(candidates)
+        } else {
+            candidates.filter { it.isEnabled }
+        }
+
+        if (ordered.isEmpty()) {
+            _state.value = PreviewState.Error(
+                voice.id,
+                "Add a voice-capable Gemini, OpenAI, or Custom /audio/speech provider first."
+            )
+            return
+        }
+
         stop()
         _state.value = PreviewState.Loading(voice.id)
 
         previewJob = scope.launch {
-            try {
-                val pcmBytes = when (provider) {
-                    VoiceProvider.GOOGLE_GEMINI -> fetchGeminiPreviewPcm(
-                        voice = voice,
-                        apiMode = apiMode,
-                        customBaseUrl = customBaseUrl,
-                        apiKey = trimmedKey
-                    )
-                    VoiceProvider.OPENAI -> fetchOpenAiPreviewPcm(
-                        voice = voice,
-                        apiMode = apiMode,
-                        customBaseUrl = customBaseUrl,
-                        apiKey = trimmedKey
-                    )
-                    VoiceProvider.ANTHROPIC, VoiceProvider.OPENROUTER -> {
-                        throw IllegalStateException("Select Google Gemini or OpenAI in AI Provider to preview voices.")
-                    }
+            var lastError: String? = null
+            for (profile in ordered) {
+                val apiKey = resolveApiKey(profile).trim()
+                val isLocal = profile.apiMode == ApiMode.CUSTOM && CustomApiProtocol.isLocalEndpoint(profile.baseUrl)
+                if (apiKey.isEmpty() && !isLocal) continue
+
+                try {
+                    val pcmBytes = fetchPreviewForProfile(voice, profile, apiKey)
+                    if (!isActive) return@launch
+                    playPcm24k(voice.id, pcmBytes)
+                    return@launch
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e.message
+                    Log.w(TAG, "Preview failed on ${profile.displayName}: ${e.message}")
                 }
-                if (!isActive) return@launch
-                playPcm24k(voice.id, pcmBytes)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Preview failed for ${voice.name}", e)
-                _state.value = PreviewState.Error(
-                    voice.id,
-                    e.message ?: "Unable to play voice preview."
-                )
             }
+            _state.value = PreviewState.Error(
+                voice.id,
+                lastError?.take(140)
+                    ?: "No active provider supports AI audio previews. Add Gemini, OpenAI, or a Custom /audio/speech endpoint."
+            )
+        }
+    }
+
+    private fun fetchPreviewForProfile(
+        voice: VoiceProfile,
+        profile: SavedProviderProfile,
+        apiKey: String
+    ): ByteArray {
+        return when {
+            profile.apiMode == ApiMode.DIRECT && profile.directProvider == VoiceProvider.GOOGLE_GEMINI ->
+                fetchGeminiPreviewPcm(voice, "https://generativelanguage.googleapis.com", apiKey)
+            profile.apiMode == ApiMode.DIRECT && profile.directProvider == VoiceProvider.OPENAI ->
+                fetchOpenAiSpeechPcm(voice, "https://api.openai.com/v1/audio/speech", apiKey, "gpt-4o-mini-tts", emptyList())
+            profile.apiMode == ApiMode.CUSTOM -> {
+                val protocol = CustomApiProtocol.resolve(profile.protocol, profile.baseUrl)
+                if (protocol == CustomApiProtocol.GOOGLE_GEMINI && profile.voiceEndpointOverride.isBlank()) {
+                    val base = CustomApiProtocol.normalizeBaseUrl(profile.baseUrl).substringBefore("/v1beta")
+                    fetchGeminiPreviewPcm(voice, base, apiKey)
+                } else {
+                    val speechUrl = resolveCustomSpeechEndpoint(profile)
+                    val model = if (profile.modelId.lowercase().contains("tts")) profile.modelId else "tts-1"
+                    fetchOpenAiSpeechPcm(voice, speechUrl, apiKey, model, profile.customHeaders)
+                }
+            }
+            else -> throw IllegalStateException("${profile.displayName} does not expose an audio preview endpoint.")
         }
     }
 
     private fun fetchGeminiPreviewPcm(
         voice: VoiceProfile,
-        apiMode: ApiMode,
-        customBaseUrl: String,
+        baseRoot: String,
         apiKey: String
     ): ByteArray {
         val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
-        val base = if (apiMode == ApiMode.CUSTOM && customBaseUrl.isNotBlank()) {
-            customBaseUrl.trim().trimEnd('/')
-        } else {
-            "https://generativelanguage.googleapis.com"
-        }
+        val base = baseRoot.trim().trimEnd('/')
         val url = "$base/v1beta/models/gemini-3.1-flash-tts-preview:generateContent?key=$encodedKey"
 
         val bodyJson = JSONObject().apply {
@@ -179,41 +221,40 @@ class VoicePreviewPlayer {
         }
     }
 
-    private fun fetchOpenAiPreviewPcm(
+    private fun fetchOpenAiSpeechPcm(
         voice: VoiceProfile,
-        apiMode: ApiMode,
-        customBaseUrl: String,
-        apiKey: String
+        speechUrl: String,
+        apiKey: String,
+        model: String,
+        extraHeaders: List<com.vesper.assistant.core.config.CustomHeader>
     ): ByteArray {
-        val base = if (apiMode == ApiMode.CUSTOM && customBaseUrl.isNotBlank()) {
-            customBaseUrl.trim().trimEnd('/')
-        } else {
-            "https://api.openai.com/v1"
-        }
         val bodyJson = JSONObject().apply {
-            put("model", "gpt-4o-mini-tts")
+            put("model", model)
             put("voice", voice.openAiVoiceId)
             put("input", voice.previewText)
             put("response_format", "pcm")
-            put("instructions", "Speak naturally with calm confidence and mature warmth.")
         }
-        val request = Request.Builder()
-            .url("$base/audio/speech")
-            .addHeader("Authorization", "Bearer $apiKey")
+        val builder = Request.Builder()
+            .url(speechUrl)
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+        if (apiKey.isNotBlank()) {
+            builder.addHeader("Authorization", "Bearer $apiKey")
+        }
+        extraHeaders.forEach { header ->
+            if (header.key.isNotBlank()) builder.addHeader(header.key, header.value)
+        }
 
-        client.newCall(request).execute().use { response ->
+        client.newCall(builder.build()).execute().use { response ->
             if (!response.isSuccessful) {
                 val raw = response.body?.string().orEmpty()
-                val msg = parseErrorMessage(raw) ?: "Preview failed (HTTP ${response.code})."
+                val msg = parseErrorMessage(raw) ?: "Audio endpoint returned HTTP ${response.code}."
                 throw IllegalStateException(msg)
             }
             val bytes = response.body?.bytes()
             if (bytes == null || bytes.isEmpty()) {
                 throw IllegalStateException("API returned empty audio.")
             }
-            return bytes
+            return stripWavHeaderIfPresent(bytes)
         }
     }
 
@@ -318,5 +359,14 @@ class VoicePreviewPlayer {
     companion object {
         private const val TAG = "VoicePreviewPlayer"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun resolveCustomSpeechEndpoint(profile: SavedProviderProfile): String {
+            val override = profile.voiceEndpointOverride.trim().trimEnd('/')
+            if (override.isNotEmpty()) {
+                return if (override.endsWith("/audio/speech")) override else "$override/audio/speech"
+            }
+            val root = CustomApiProtocol.openAiV1Root(profile.baseUrl)
+            return "$root/audio/speech"
+        }
     }
 }

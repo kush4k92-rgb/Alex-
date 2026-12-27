@@ -567,9 +567,111 @@ class VesperCoreTest {
             "SessionRecord",
             "PlannedStepAction",
             "ToolCallRequest",
-            "PendingTaskState"
+            "PendingTaskState",
+            "MemoryRepository",
+            "PersonaRepository",
+            "PrivacyShieldRepository",
+            "BackupManager",
+            "LicenseManager",
+            "AppUpdateChecker",
+            "VesperAssistActivity",
+            "VesperQuickSettingsTile"
         ).forEach { token ->
             assertTrue("Missing keep rule referencing $token", content.contains(token))
         }
     }
+
+    @Test
+    fun executionModeDefaultsToFastAndParsesCorrectly() {
+        assertEquals(
+            com.vesper.assistant.core.config.ExecutionMode.FAST,
+            AppConfig().executionMode
+        )
+        assertEquals(
+            com.vesper.assistant.core.config.ExecutionMode.BG,
+            com.vesper.assistant.core.config.ExecutionMode.fromId("bg")
+        )
+        assertEquals(
+            com.vesper.assistant.core.config.ExecutionMode.FAST,
+            com.vesper.assistant.core.config.ExecutionMode.fromId("unknown")
+        )
+    }
+
+    @Test
+    fun phoneControlToolsNormalizesE164AndBuildsWhatsAppDeepLink() {
+        assertEquals("919876543210", PhoneControlTools.normalizeToE164Digits("+91 98765-43210", "IN"))
+        assertEquals("919876543210", PhoneControlTools.normalizeToE164Digits("9876543210", "IN"))
+        assertEquals("14155552671", PhoneControlTools.normalizeToE164Digits("(415) 555-2671", "US"))
+        val link = PhoneControlTools.buildWhatsAppDeepLink("9876543210", "Hello there", "IN")
+        assertNotNull(link)
+        assertTrue(link!!.startsWith("https://api.whatsapp.com/send?phone=919876543210"))
+        assertTrue(link.contains("Hello"))
+    }
+
+    @Test
+    fun voicePreviewPlayerResolvesCustomSpeechEndpointCorrectly() {
+        val overrideProfile = SavedProviderProfile(
+            id = "c1",
+            apiMode = ApiMode.CUSTOM,
+            displayName = "CustomTTS",
+            baseUrl = "https://api.example.com/v1",
+            voiceEndpointOverride = "https://tts.example.com/speak",
+            modelId = "gpt-4o-mini",
+            hasApiKey = true
+        )
+        assertEquals(
+            "https://tts.example.com/speak/audio/speech",
+            com.vesper.assistant.core.voices.VoicePreviewPlayer.resolveCustomSpeechEndpoint(overrideProfile)
+        )
+        val exactOverride = overrideProfile.copy(voiceEndpointOverride = "https://tts.example.com/v1/audio/speech")
+        assertEquals(
+            "https://tts.example.com/v1/audio/speech",
+            com.vesper.assistant.core.voices.VoicePreviewPlayer.resolveCustomSpeechEndpoint(exactOverride)
+        )
+        val openAiCompat = overrideProfile.copy(voiceEndpointOverride = "")
+        assertEquals(
+            "https://api.example.com/v1/audio/speech",
+            com.vesper.assistant.core.voices.VoicePreviewPlayer.resolveCustomSpeechEndpoint(openAiCompat)
+        )
+    }
+
+    @Test
+    fun privacyShieldUsageTrackerAndNetworkMonitorPureHelpersWork() {
+        val defaults = com.vesper.assistant.core.privacy.PrivacyShieldRepository.DEFAULT_SENSITIVE_PACKAGES
+        assertTrue(defaults.contains("com.phonepe.app"))
+        assertTrue(defaults.contains("net.one97.paytm"))
+        assertTrue(com.vesper.assistant.core.privacy.PrivacyShieldRepository.matchesSensitivePattern("com.mybank.netbanking"))
+        assertFalse(com.vesper.assistant.core.privacy.PrivacyShieldRepository.matchesSensitivePattern("com.google.android.youtube"))
+
+        assertTrue(com.vesper.assistant.core.config.UsageTracker.isWithinVisionCap(10, 40))
+        assertFalse(com.vesper.assistant.core.config.UsageTracker.isWithinVisionCap(40, 40))
+        assertTrue(com.vesper.assistant.core.config.UsageTracker.isWithinVisionCap(999, 0))
+
+        assertTrue(com.vesper.assistant.core.voice_engine.NetworkMonitor.shouldTriggerReconnect("Wi-Fi", "Mobile Data", false))
+        assertTrue(com.vesper.assistant.core.voice_engine.NetworkMonitor.shouldTriggerReconnect("Wi-Fi", "Wi-Fi", true))
+        assertFalse(com.vesper.assistant.core.voice_engine.NetworkMonitor.shouldTriggerReconnect("Wi-Fi", "Wi-Fi", false))
+        assertFalse(com.vesper.assistant.core.voice_engine.NetworkMonitor.shouldTriggerReconnect(null, "Wi-Fi", false))
+    }
+
+    @Test
+    fun memoryRepositoryDeduplicatesCapsAndExtractsPersonalFacts() {
+        val capped = com.vesper.assistant.core.memory.MemoryRepository.capForPrompt(
+            (1..20).map { "Fact number $it" } + listOf("Fact number 1", "fact number 1")
+        )
+        assertEquals(12, capped.size)
+        assertEquals("User's name is Aarav", com.vesper.assistant.core.memory.MemoryRepository.extractCandidateFact("My name is Aarav"))
+        assertEquals("Lives in Mumbai", com.vesper.assistant.core.memory.MemoryRepository.extractCandidateFact("I live in Mumbai"))
+        assertNull(com.vesper.assistant.core.memory.MemoryRepository.extractCandidateFact("Where do I live?"))
+    }
+
+    @Test
+    fun licenseManagerValidatesSignedKeysAndRejectsTampering() {
+        val validKey = com.vesper.assistant.core.license.LicenseManager.DEV_TEST_KEY
+        assertTrue(com.vesper.assistant.core.license.LicenseManager.verifySignedKey(validKey))
+        val tampered = validKey.dropLast(1) + if (validKey.last() == 'A') 'B' else 'A'
+        assertFalse(com.vesper.assistant.core.license.LicenseManager.verifySignedKey(tampered))
+        assertFalse(com.vesper.assistant.core.license.LicenseManager.verifySignedKey("NOT-A-VALID-KEY"))
+        assertTrue(com.vesper.assistant.core.license.LicenseManager.maskKey(validKey).contains("****"))
+    }
 }
+

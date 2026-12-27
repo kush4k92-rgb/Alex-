@@ -50,6 +50,7 @@ import com.vesper.assistant.R
 import com.vesper.assistant.core.chat_engine.ChatAttachment
 import com.vesper.assistant.core.chat_engine.ChatMessage
 import com.vesper.assistant.core.chat_engine.ChatRole
+import com.vesper.assistant.core.config.ExecutionMode
 import com.vesper.assistant.ui.components.DarkGridBackground
 import com.vesper.assistant.ui.components.MarkdownText
 import com.vesper.assistant.ui.components.UnifiedInputBar
@@ -86,6 +87,8 @@ fun ChatView(
     failoverNotice: String? = null,
     showPermissionsShortcut: Boolean = false,
     onOpenPermissions: () -> Unit = {},
+    executionMode: ExecutionMode = ExecutionMode.FAST,
+    onToggleExecutionMode: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -107,7 +110,9 @@ fun ChatView(
         ) {
             UnifiedTopBar(
                 onOpenMenu = onOpenMenu,
-                onOpenAiHub = onOpenAiHub
+                onOpenAiHub = onOpenAiHub,
+                executionMode = executionMode,
+                onToggleExecutionMode = onToggleExecutionMode
             )
 
             AnimatedVisibility(visible = !failoverNotice.isNullOrBlank()) {

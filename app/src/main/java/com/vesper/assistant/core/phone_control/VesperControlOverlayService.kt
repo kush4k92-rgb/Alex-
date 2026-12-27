@@ -20,8 +20,10 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
@@ -56,6 +58,7 @@ class VesperControlOverlayService : Service() {
     private var pillView: View? = null
     private var pillTextView: TextView? = null
     private var modalOverlayView: View? = null
+    private var quickTriggerView: View? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -77,8 +80,22 @@ class VesperControlOverlayService : Service() {
                 removePill()
                 removeModalOverlay()
                 _isOverlayActive.value = false
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                if (quickTriggerView == null) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_SHOW_TRIGGER -> {
+                startForegroundCompat("Quick trigger ready")
+                showQuickTriggerBubble()
+            }
+            ACTION_HIDE_TRIGGER -> {
+                removeQuickTriggerBubble()
+                if (pillView == null) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
             else -> {
@@ -93,6 +110,7 @@ class VesperControlOverlayService : Service() {
     override fun onDestroy() {
         removePill()
         removeModalOverlay()
+        removeQuickTriggerBubble()
         _isOverlayActive.value = false
         if (instance === this) instance = null
         super.onDestroy()
@@ -379,6 +397,117 @@ class VesperControlOverlayService : Service() {
         }
     }
 
+    private fun showQuickTriggerBubble() {
+        mainHandler.post {
+            if (!Settings.canDrawOverlays(this)) return@post
+            val wm = windowManager ?: return@post
+            if (quickTriggerView != null) return@post
+
+            val sizePx = dp(48)
+            val bubble = FrameLayout(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#E6080E1A"))
+                    setStroke(dp(2), Color.parseColor("#32DFF5"))
+                }
+                elevation = dp(8).toFloat()
+                contentDescription = "Launch VESPER Voice"
+            }
+            val dot = TextView(this).apply {
+                text = "V"
+                setTextColor(Color.parseColor("#32DFF5"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            bubble.addView(dot)
+
+            val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+
+            val params = WindowManager.LayoutParams(
+                sizePx,
+                sizePx,
+                overlayType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.END
+                x = dp(12)
+                y = resources.displayMetrics.heightPixels / 3
+            }
+
+            var downX = 0f
+            var downY = 0f
+            var startX = 0
+            var startY = 0
+            var moved = false
+            bubble.setOnTouchListener { view, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = event.rawX
+                        downY = event.rawY
+                        startX = params.x
+                        startY = params.y
+                        moved = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.rawX - downX
+                        val dy = event.rawY - downY
+                        if (kotlin.math.abs(dx) > dp(6) || kotlin.math.abs(dy) > dp(6)) {
+                            moved = true
+                            params.x = (startX - dx.toInt()).coerceAtLeast(0)
+                            params.y = (startY + dy.toInt()).coerceAtLeast(dp(36))
+                            try { wm.updateViewLayout(view, params) } catch (_: Exception) {}
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (!moved) {
+                            view.performClick()
+                            val launch = Intent(this, MainActivity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                putExtra(com.vesper.assistant.core.triggers.VesperAssistActivity.EXTRA_START_VOICE_DIRECT, true)
+                            }
+                            try { startActivity(launch) } catch (_: Exception) {}
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+
+            try {
+                wm.addView(bubble, params)
+                quickTriggerView = bubble
+            } catch (_: Exception) {
+                quickTriggerView = null
+            }
+        }
+    }
+
+    private fun removeQuickTriggerBubble() {
+        mainHandler.post {
+            quickTriggerView?.let {
+                try { windowManager?.removeView(it) } catch (_: Exception) {}
+            }
+            quickTriggerView = null
+        }
+    }
+
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
@@ -391,6 +520,8 @@ class VesperControlOverlayService : Service() {
         private const val NOTIFICATION_ID = 4201
         private const val ACTION_STOP = "com.vesper.assistant.action.STOP_CONTROL"
         private const val ACTION_HIDE = "com.vesper.assistant.action.HIDE_OVERLAY"
+        private const val ACTION_SHOW_TRIGGER = "com.vesper.assistant.action.SHOW_QUICK_TRIGGER"
+        private const val ACTION_HIDE_TRIGGER = "com.vesper.assistant.action.HIDE_QUICK_TRIGGER"
         private const val EXTRA_STATUS_TEXT = "status_text"
 
         @Volatile
@@ -450,6 +581,22 @@ class VesperControlOverlayService : Service() {
                     svc.removePill()
                     svc.removeModalOverlay()
                 }
+            }
+        }
+
+        fun setQuickTriggerEnabled(context: Context, enabled: Boolean) {
+            val appCtx = context.applicationContext
+            if (enabled && !Settings.canDrawOverlays(appCtx)) return
+            val intent = Intent(appCtx, VesperControlOverlayService::class.java).apply {
+                action = if (enabled) ACTION_SHOW_TRIGGER else ACTION_HIDE_TRIGGER
+            }
+            try {
+                if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appCtx.startForegroundService(intent)
+                } else {
+                    appCtx.startService(intent)
+                }
+            } catch (_: Exception) {
             }
         }
 
@@ -537,6 +684,55 @@ class VesperControlOverlayService : Service() {
             pendingHandoverDeferred?.complete(resume)
             pendingHandoverDeferred = null
         }
+
+        /**
+         * OEM-safe BG mode escalation: posts a high-priority notification with a "Run & Return"
+         * action button whenever overlay permission is unavailable or blocked on Xiaomi/Vivo/Oppo/Realme.
+         */
+        fun postBgForegroundHandoffNotification(
+            context: Context,
+            title: String,
+            detail: String,
+            runIntent: Intent
+        ) {
+            val appCtx = context.applicationContext
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    BG_HANDOFF_CHANNEL_ID,
+                    "VESPER Foreground Handoff",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Prompts before switching to foreground during BG mode tasks."
+                }
+                nm.createNotificationChannel(channel)
+            }
+            val pendingRun = PendingIntent.getActivity(
+                appCtx,
+                4301,
+                runIntent.apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val notification = NotificationCompat.Builder(appCtx, BG_HANDOFF_CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher_round)
+                .setContentTitle(title)
+                .setContentText(detail)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(pendingRun)
+                .addAction(0, "Run & Return", pendingRun)
+                .build()
+            try {
+                nm.notify(BG_HANDOFF_NOTIFICATION_ID, notification)
+            } catch (_: Exception) {
+            }
+        }
+
+        private const val BG_HANDOFF_CHANNEL_ID = "vesper_bg_handoff"
+        private const val BG_HANDOFF_NOTIFICATION_ID = 4301
 
         private fun triggerStopFromUser() {
             resolvePendingConfirmation(false)

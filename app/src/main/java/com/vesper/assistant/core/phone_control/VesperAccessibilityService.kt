@@ -253,6 +253,22 @@ class VesperAccessibilityService : AccessibilityService() {
             )
 
         val pkg = root.packageName?.toString().orEmpty().ifBlank { _currentPackageName.value }
+        if (com.vesper.assistant.core.privacy.PrivacyShieldRepository.getInstance(this).isProtected(pkg)) {
+            return ScreenPerception(
+                packageName = pkg,
+                indexedNodes = emptyList(),
+                compactText = com.vesper.assistant.core.privacy.PrivacyShieldRepository.BLOCKED_MESSAGE,
+                jsonSnapshot = JSONObject()
+                    .put("package", pkg)
+                    .put("privacyShieldBlocked", true)
+                    .put("nodeCount", 0)
+                    .put("nodes", JSONArray())
+                    .toString(),
+                isSparseOrWebView = false,
+                isKeyboardVisible = _isKeyboardVisible.value,
+                keyboardTopNormY = pxToNorm(0, keyboardTopY.coerceAtMost(screenH), screenW, screenH).second
+            )
+        }
         val nodes = mutableListOf<IndexedUiNode>()
         val nodesJson = JSONArray()
         val compactBuilder = StringBuilder()
@@ -390,6 +406,9 @@ class VesperAccessibilityService : AccessibilityService() {
      * and returning [ScreenCaptureResult.SecureScreenBlocked] on FLAG_SECURE windows.
      */
     suspend fun captureScreenResult(maxWidth: Int = 720, quality: Int = 65): ScreenCaptureResult {
+        if (com.vesper.assistant.core.privacy.PrivacyShieldRepository.getInstance(this).isProtected(_currentPackageName.value)) {
+            return ScreenCaptureResult.SecureScreenBlocked
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return ScreenCaptureResult.Unavailable("Screenshot API requires Android 11+.")
         }
@@ -486,8 +505,14 @@ class VesperAccessibilityService : AccessibilityService() {
     suspend fun tapNode(index: Int): Boolean {
         val entry = lastIndexedNodes.firstOrNull { it.index == index } ?: return false
         val target = findClickableAncestor(entry.nodeRef) ?: entry.nodeRef
-        if (try { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Exception) { false }) {
-            return true
+        val eventBefore = maxOf(lastWindowStateChangeMs.get(), lastContentChangeMs.get())
+        val clickReturnedTrue = try { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Exception) { false }
+        if (clickReturnedTrue) {
+            // Verified Tap Fallback: wait 280ms for a real window/content event.
+            // Flutter/React Native/Compose/WebView often return true without dispatching a tap.
+            delay(280L)
+            val eventAfter = maxOf(lastWindowStateChangeMs.get(), lastContentChangeMs.get())
+            if (eventAfter > eventBefore) return true
         }
         return tapAt(entry.bounds.centerX().toFloat(), entry.bounds.centerY().toFloat())
     }

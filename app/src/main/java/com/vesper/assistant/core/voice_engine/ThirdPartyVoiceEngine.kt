@@ -51,10 +51,7 @@ class ThirdPartyVoiceEngine(
 
     override val provider: VoiceProvider = VoiceProvider.OPENAI
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
+    private val httpClient = com.vesper.assistant.core.config.VesperHttpClient.withReadTimeout(30)
 
     private val chatEngine = ChatEngine()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -316,33 +313,47 @@ class ThirdPartyVoiceEngine(
                     }
                 }
                 val enrichedInstruction = cfg.systemInstruction + "\n\n" + VesperToolRegistry.toCompactPromptFallback()
-
-                chatEngine.streamCustomReply(
-                    baseUrl = cfg.customBaseUrl,
-                    apiKey = cfg.apiKey,
-                    modelId = cfg.model,
-                    protocol = cfg.customProtocol,
-                    customHeaders = cfg.customHeaders,
-                    timeoutSeconds = cfg.timeoutSeconds,
-                    systemInstruction = enrichedInstruction,
-                    history = conversationHistory.toList(),
-                    onToolCall = toolBridge
-                ).collect { delta ->
-                    if (!isActive || isStopped.get()) return@collect
-                    fullReply.append(delta)
-                    sentenceBuffer.append(delta)
-                    callbacks?.onAssistantTranscript(delta, append = true, isFinal = false)
-
-                    val flushable = extractCompletedSentence(sentenceBuffer)
-                    if (flushable != null) {
-                        speakSentence(flushable, cfg, ttsAuth)
+                val sentenceQueue = kotlinx.coroutines.channels.Channel<String>(
+                    capacity = kotlinx.coroutines.channels.Channel.UNLIMITED
+                )
+                val ttsConsumerJob = launch {
+                    for (sentence in sentenceQueue) {
+                        if (!isActive || isStopped.get()) break
+                        speakSentence(sentence, cfg, ttsAuth)
                     }
                 }
 
-                val remaining = sentenceBuffer.toString().trim()
-                if (remaining.isNotEmpty() && isActive && !isStopped.get()) {
-                    speakSentence(remaining, cfg, ttsAuth)
+                try {
+                    chatEngine.streamCustomReply(
+                        baseUrl = cfg.customBaseUrl,
+                        apiKey = cfg.apiKey,
+                        modelId = cfg.model,
+                        protocol = cfg.customProtocol,
+                        customHeaders = cfg.customHeaders,
+                        timeoutSeconds = cfg.timeoutSeconds,
+                        systemInstruction = enrichedInstruction,
+                        history = conversationHistory.toList(),
+                        onToolCall = toolBridge
+                    ).collect { delta ->
+                        if (!isActive || isStopped.get()) return@collect
+                        fullReply.append(delta)
+                        sentenceBuffer.append(delta)
+                        callbacks?.onAssistantTranscript(delta, append = true, isFinal = false)
+
+                        val flushable = extractCompletedSentence(sentenceBuffer)
+                        if (flushable != null) {
+                            sentenceQueue.trySend(flushable)
+                        }
+                    }
+
+                    val remaining = sentenceBuffer.toString().trim()
+                    if (remaining.isNotEmpty() && isActive && !isStopped.get()) {
+                        sentenceQueue.trySend(remaining)
+                    }
+                } finally {
+                    sentenceQueue.close()
                 }
+                ttsConsumerJob.join()
 
                 val finalText = fullReply.toString().trim()
                 if (finalText.isNotEmpty()) {
@@ -624,7 +635,7 @@ class ThirdPartyVoiceEngine(
         private const val TAG = "ThirdPartyVoiceEngine"
         private const val INPUT_SAMPLE_RATE = 16000
         private const val OUTPUT_SAMPLE_RATE = 24000
-        private const val VAD_SILENCE_MS = 900L
+        private const val VAD_SILENCE_MS = 800L
         private const val MIN_UTTERANCE_MS = 350L
         private const val MAX_UTTERANCE_BYTES = INPUT_SAMPLE_RATE * 2 * 25
         private const val SPEECH_ONSET_RMS_THRESHOLD = 0.045f

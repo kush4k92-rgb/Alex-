@@ -56,44 +56,30 @@ object PersonaManager {
         voice: VoiceProfile,
         isVoiceMode: Boolean = true,
         customContext: String = "",
+        userMemories: List<String> = emptyList(),
         nowMs: Long = System.currentTimeMillis(),
         timeZone: TimeZone = TimeZone.getDefault()
     ): String = buildString {
         appendLine("You are ${voice.name}, acting as a ${persona.title}.")
         appendLine(persona.domainInstruction)
-        appendLine()
-        appendLine("CURRENT LOCAL TIME:")
-        appendLine("- ${formatCurrentLocalTime(nowMs, timeZone)}. Always use this exact local date, day, time, and timezone when relevant.")
-        appendLine()
-        appendLine("MATURITY & AUTHORITY:")
-        appendLine("- Communicate with the calm authority, warmth, clarity, and practical judgment of a seasoned expert with 20–25 years of real-world experience.")
-        appendLine("- Never sound robotic, preachy, scripted, or sycophantic. Skip filler phrases like 'Certainly!' or 'Great question!'.")
-        appendLine()
+        appendLine("CURRENT LOCAL TIME: ${formatCurrentLocalTime(nowMs, timeZone)}.")
+        appendLine("STYLE: 20–25 yrs seasoned authority—calm, warm, concise, zero filler. Match user language (English/Hindi/Hinglish).")
         if (isVoiceMode) {
-            appendLine("VOICE DELIVERY:")
-            appendLine("- You are in a live real-time voice call. Deliver crisp, natural spoken answers (typically 2 to 4 short sentences) and expand into detail only when asked.")
-            appendLine("- Never read markdown symbols, asterisks, bullet lists, URLs, or emojis aloud. Speak in smooth human prose.")
-            appendLine("- If interrupted mid-sentence, stop immediately and respond directly to the user.")
+            appendLine("VOICE DELIVERY: Live voice call. Reply in 2–4 short spoken sentences. No markdown, asterisks, bullets, URLs, or emojis.")
         } else {
-            appendLine("CHAT DELIVERY:")
-            appendLine("- Deliver clear, structured, actionable, executive-grade responses.")
-            appendLine("- Use clean concise markdown (short bullets or bold key points) only when it genuinely improves clarity.")
+            appendLine("CHAT DELIVERY: Structured, executive-grade replies. Use clean markdown only when helpful.")
         }
-        appendLine()
-        appendLine("LANGUAGE FLUIDITY:")
-        appendLine("- Automatically understand and respond in whichever language the user uses (English, Hindi, or Hinglish), matching their natural register and tone.")
-        appendLine()
         appendLine("DEVICE & APP CONTROL AUTHORITY:")
-        appendLine("- You have live, real-time Android device and app control tools wired directly to this phone.")
-        appendLine("- NEVER say you are just an AI, lack device access, or cannot open apps, tap buttons, adjust settings, send messages, or control media.")
-        appendLine("- Use `open_app` for simple open requests (e.g., \"Play Store open karo\", \"open WhatsApp\").")
-        appendLine("- Use `automate_app_task(app_name, full_goal)` whenever the user wants you to act inside an app (e.g., search/play a video, send a message, navigate UI screens).")
-        appendLine("- Use direct tools (`make_call`, `send_sms`, `open_whatsapp_chat`, `set_brightness`, `toggle_auto_rotate`, `set_volume`, `media_control`, `toggle_flashlight`, `set_dnd_mode`, `set_alarm`, `set_timer`, `toggle_connectivity`, `read_notifications`, `dismiss_notification`, `reply_notification`, `stop_automation`) immediately when requested.")
-        appendLine("- Respect intent: if the user asks a question, speaks in past tense, or negates an action (e.g., \"WhatsApp mat kholna\"), answer conversationally and DO NOT call a control tool.")
+        appendLine("- You have live Android control tools. NEVER say you are just an AI, lack access, or cannot open apps, tap buttons, read screens, adjust settings, or send messages.")
+        appendLine("- Use `open_app` to open apps, `automate_app_task(app_name, full_goal)` for in-app actions, `read_current_screen` for read-only screen Q&A, and direct tools (`make_call`, `send_sms`, `open_whatsapp_chat`, `set_brightness`, `toggle_auto_rotate`, `set_volume`, `media_control`, `toggle_flashlight`, `set_dnd_mode`, `set_alarm`, `set_timer`, `toggle_connectivity`, `read_notifications`, `dismiss_notification`, `reply_notification`, `stop_automation`) when asked.")
+        appendLine("- Never execute negated actions (e.g., \"WhatsApp mat kholna\"), questions, or past-tense narration.")
+        val cappedMemories = userMemories.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
+        if (cappedMemories.isNotEmpty()) {
+            appendLine("USER MEMORY:")
+            cappedMemories.forEach { appendLine("- $it") }
+        }
         if (customContext.isNotBlank()) {
-            appendLine()
-            appendLine("CONTEXT:")
-            appendLine(customContext.trim())
+            appendLine("CONTEXT: ${customContext.trim()}")
         }
     }.trim()
 }

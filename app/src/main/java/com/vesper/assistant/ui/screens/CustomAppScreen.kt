@@ -30,13 +30,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.BubbleChart
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -51,12 +56,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vesper.assistant.R
+import com.vesper.assistant.core.config.ExecutionMode
 import com.vesper.assistant.core.phone_control.DiagnosticsSnapshot
 import com.vesper.assistant.core.phone_control.PermissionManager
 import com.vesper.assistant.core.phone_control.PermissionsSummary
 import com.vesper.assistant.ui.theme.CallRed
 import com.vesper.assistant.ui.theme.CoolGrey
 import com.vesper.assistant.ui.theme.CrispWhite
+import com.vesper.assistant.ui.theme.CyanBlueBrush
+import com.vesper.assistant.ui.theme.CyanGlowWash
 import com.vesper.assistant.ui.theme.NavyBackground
 import com.vesper.assistant.ui.theme.NeonCyan
 import com.vesper.assistant.ui.theme.SlateBorder
@@ -73,6 +81,12 @@ import java.util.Locale
 fun CustomAppScreen(
     permissionsSummary: PermissionsSummary,
     diagnostics: DiagnosticsSnapshot = DiagnosticsSnapshot(),
+    executionMode: ExecutionMode = ExecutionMode.FAST,
+    protectedAppsCount: Int = 0,
+    floatingTriggerEnabled: Boolean = false,
+    onSelectExecutionMode: (ExecutionMode) -> Unit = {},
+    onOpenPrivacyShield: () -> Unit = {},
+    onToggleFloatingTrigger: (Boolean) -> Unit = {},
     onRefreshDiagnostics: () -> Unit = {},
     onOpenPermissions: () -> Unit,
     onBack: () -> Unit,
@@ -127,6 +141,63 @@ fun CustomAppScreen(
                 .padding(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Slim Fast | BG segmented mode toggle
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = SlateSurface,
+                border = BorderStroke(1.dp, SlateBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(42.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SlateSurfaceAlt)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ExecutionMode.entries.forEach { mode ->
+                            val active = executionMode == mode
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .then(
+                                        if (active) Modifier.background(CyanBlueBrush)
+                                        else Modifier
+                                    )
+                                    .clickable { onSelectExecutionMode(mode) }
+                                    .testTag("custom_app_mode_${mode.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    color = if (active) NavyBackground else CoolGrey,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = if (executionMode == ExecutionMode.FAST) {
+                            stringResource(R.string.mode_fast_hint)
+                        } else {
+                            stringResource(R.string.mode_bg_hint)
+                        },
+                        color = CoolGrey,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                }
+            }
+
             SettingsNavigationCard(
                 icon = Icons.Rounded.Security,
                 title = stringResource(R.string.permissions_title),
@@ -139,11 +210,99 @@ fun CustomAppScreen(
                 testTag = "custom_app_permissions_card"
             )
 
+            SettingsNavigationCard(
+                icon = Icons.Rounded.Shield,
+                title = stringResource(R.string.privacy_shield_title),
+                subtitle = stringResource(R.string.privacy_shield_subtitle_format, protectedAppsCount),
+                onClick = onOpenPrivacyShield,
+                testTag = "custom_app_privacy_shield_card"
+            )
+
+            SettingsNavigationCard(
+                icon = Icons.Rounded.Mic,
+                title = stringResource(R.string.default_assistant_title),
+                subtitle = stringResource(R.string.default_assistant_subtitle),
+                onClick = { openDefaultAssistantSettings(context) },
+                testTag = "custom_app_default_assistant_card"
+            )
+
+            // Floating Quick Trigger Toggle (OFF by default)
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = SlateSurface,
+                border = BorderStroke(1.dp, SlateBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(CyanGlowWash),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BubbleChart,
+                            contentDescription = null,
+                            tint = NeonCyan,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.floating_trigger_title),
+                            color = CrispWhite,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = stringResource(R.string.floating_trigger_subtitle),
+                            color = CoolGrey,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Switch(
+                        checked = floatingTriggerEnabled,
+                        onCheckedChange = onToggleFloatingTrigger,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = NavyBackground,
+                            checkedTrackColor = NeonCyan,
+                            uncheckedThumbColor = CoolGrey,
+                            uncheckedTrackColor = SlateSurfaceAlt,
+                            uncheckedBorderColor = SlateBorder
+                        ),
+                        modifier = Modifier.testTag("custom_app_floating_trigger_switch")
+                    )
+                }
+            }
+
             DiagnosticsCard(
                 diagnostics = diagnostics,
                 onOpenOemHelper = { openOemAutoStartHelper(context) }
             )
+            Spacer(modifier = Modifier.height(12.dp))
         }
+    }
+}
+
+private fun openDefaultAssistantSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        PermissionManager.openAppInfo(context)
     }
 }
 

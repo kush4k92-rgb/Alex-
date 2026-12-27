@@ -21,7 +21,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Backup
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -54,8 +58,16 @@ import com.vesper.assistant.ui.theme.SlateSurface
  */
 @Composable
 fun SettingsScreen(
+    memoryCount: Int = 0,
+    memoryEnabled: Boolean = true,
+    licenseLabel: String = "Free / Trial",
+    appVersionName: String = "2.0.0",
     onOpenAiHub: () -> Unit,
     onOpenCustomApp: () -> Unit,
+    onOpenMemory: () -> Unit = {},
+    onOpenBackupRestore: () -> Unit = {},
+    onOpenLicense: () -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -116,7 +128,38 @@ fun SettingsScreen(
                 onClick = onOpenCustomApp,
                 testTag = "settings_custom_app_card"
             )
-            // Future modular sections (e.g., Memory, License/Plan, About) plug in right here.
+            SettingsNavigationCard(
+                icon = Icons.Rounded.Memory,
+                title = stringResource(R.string.settings_memory_title),
+                subtitle = if (memoryEnabled) {
+                    stringResource(R.string.settings_memory_subtitle_on, memoryCount)
+                } else {
+                    stringResource(R.string.settings_memory_subtitle_off)
+                },
+                onClick = onOpenMemory,
+                testTag = "settings_memory_card"
+            )
+            SettingsNavigationCard(
+                icon = Icons.Rounded.Backup,
+                title = stringResource(R.string.settings_backup_title),
+                subtitle = stringResource(R.string.settings_backup_subtitle),
+                onClick = onOpenBackupRestore,
+                testTag = "settings_backup_card"
+            )
+            SettingsNavigationCard(
+                icon = Icons.Rounded.VerifiedUser,
+                title = stringResource(R.string.settings_license_title),
+                subtitle = licenseLabel,
+                onClick = onOpenLicense,
+                testTag = "settings_license_card"
+            )
+            SettingsNavigationCard(
+                icon = Icons.Rounded.SystemUpdate,
+                title = stringResource(R.string.settings_about_title),
+                subtitle = stringResource(R.string.settings_about_subtitle, appVersionName),
+                onClick = onCheckForUpdates,
+                testTag = "settings_about_card"
+            )
         }
     }
 }

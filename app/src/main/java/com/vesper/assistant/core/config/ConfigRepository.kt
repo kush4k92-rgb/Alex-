@@ -95,7 +95,12 @@ class ConfigRepository(context: Context) {
             outputVolume = prefs.getFloat(KEY_OUTPUT_VOLUME, 1.0f).coerceIn(0f, 1f),
             speechSpeed = prefs.getFloat(KEY_SPEECH_SPEED, 1.0f).coerceIn(0.75f, 1.50f),
             savedKeyProviders = savedKeyProviders(),
-            hasCustomKey = keyStore.hasSecret(SecureKeyStore.KEY_CUSTOM_API)
+            hasCustomKey = keyStore.hasSecret(SecureKeyStore.KEY_CUSTOM_API),
+            executionMode = ExecutionMode.fromId(prefs.getString(KEY_EXECUTION_MODE, ExecutionMode.FAST.id)),
+            hasCompletedOnboarding = prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false),
+            floatingTriggerEnabled = prefs.getBoolean(KEY_FLOATING_TRIGGER, false),
+            visionDailyCap = prefs.getInt(KEY_VISION_DAILY_CAP, AppConfig.DEFAULT_VISION_DAILY_CAP),
+            memoryEnabled = prefs.getBoolean(KEY_MEMORY_ENABLED, true)
         )
 
         val migratedProviders = loadOrMigrateSavedProviders(baseConfig)
@@ -541,6 +546,32 @@ class ConfigRepository(context: Context) {
         _config.update { it.copy(speechSpeed = clamped) }
     }
 
+    fun setExecutionMode(mode: ExecutionMode) {
+        prefs.edit().putString(KEY_EXECUTION_MODE, mode.id).apply()
+        _config.update { it.copy(executionMode = mode) }
+    }
+
+    fun setOnboardingCompleted(completed: Boolean) {
+        prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, completed).apply()
+        _config.update { it.copy(hasCompletedOnboarding = completed) }
+    }
+
+    fun setFloatingTriggerEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FLOATING_TRIGGER, enabled).apply()
+        _config.update { it.copy(floatingTriggerEnabled = enabled) }
+    }
+
+    fun setVisionDailyCap(cap: Int) {
+        val normalized = if (cap <= 0) 0 else cap.coerceIn(10, 200)
+        prefs.edit().putInt(KEY_VISION_DAILY_CAP, normalized).apply()
+        _config.update { it.copy(visionDailyCap = normalized) }
+    }
+
+    fun setMemoryEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_MEMORY_ENABLED, enabled).apply()
+        _config.update { it.copy(memoryEnabled = enabled) }
+    }
+
     companion object {
         private const val PREFS_NAME = "vesper_config_v2"
         private const val KEY_SAVED_PROVIDERS = "saved_providers_v1"
@@ -559,5 +590,10 @@ class ConfigRepository(context: Context) {
         private const val KEY_PERSONA_ID = "selected_persona_id"
         private const val KEY_OUTPUT_VOLUME = "output_volume"
         private const val KEY_SPEECH_SPEED = "speech_speed"
+        private const val KEY_EXECUTION_MODE = "execution_mode"
+        private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+        private const val KEY_FLOATING_TRIGGER = "floating_trigger_enabled"
+        private const val KEY_VISION_DAILY_CAP = "vision_daily_cap"
+        private const val KEY_MEMORY_ENABLED = "memory_enabled"
     }
 }

@@ -44,6 +44,26 @@
 -keep class com.vesper.assistant.core.phone_control.VesperNotificationService { *; }
 -keep class com.vesper.assistant.core.phone_control.VesperControlOverlayService { *; }
 -keep class com.vesper.assistant.core.voice_engine.VesperVoiceForegroundService { *; }
+-keep class com.vesper.assistant.core.config.ExecutionMode { *; }
+-keep class com.vesper.assistant.core.config.BackupManager { *; }
+-keep class com.vesper.assistant.core.config.BackupPayload { *; }
+-keep class com.vesper.assistant.core.config.UsageTracker { *; }
+-keep class com.vesper.assistant.core.config.DailyUsageSnapshot { *; }
+-keep class com.vesper.assistant.core.memory.MemoryEntry { *; }
+-keep class com.vesper.assistant.core.memory.MemoryRepository { *; }
+-keep class com.vesper.assistant.core.personas.PersonaTone { *; }
+-keep class com.vesper.assistant.core.personas.CustomPersonaRecord { *; }
+-keep class com.vesper.assistant.core.personas.PersonaRepository { *; }
+-keep class com.vesper.assistant.core.privacy.PrivacyShieldRepository { *; }
+-keep class com.vesper.assistant.core.privacy.ShieldedAppItem { *; }
+-keep class com.vesper.assistant.core.license.LicenseManager { *; }
+-keep class com.vesper.assistant.core.license.LicenseState { *; }
+-keep class com.vesper.assistant.core.license.LicenseTier { *; }
+-keep class com.vesper.assistant.core.license.FeatureGate { *; }
+-keep class com.vesper.assistant.core.updater.AppUpdateChecker { *; }
+-keep class com.vesper.assistant.core.updater.UpdateManifest { *; }
+-keep class com.vesper.assistant.core.triggers.VesperAssistActivity { *; }
+-keep class com.vesper.assistant.core.triggers.VesperQuickSettingsTile { *; }
 
 # Keep enums cleanly for valueOf/values lookups
 -keepclassmembers enum * {

@@ -37,7 +37,7 @@ class GeminiLiveEngine(
 
     override val provider: VoiceProvider = VoiceProvider.GOOGLE_GEMINI
 
-    private val client = OkHttpClient.Builder()
+    private val client = com.vesper.assistant.core.config.VesperHttpClient.shared.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
@@ -325,25 +325,33 @@ class GeminiLiveEngine(
             val name = fn.optString("name").trim()
             val argsJson = fn.optJSONObject("args")?.toString() ?: "{}"
             if (name.isEmpty()) continue
-            cb.onToolCall(ToolCallRequest(callId = callId, name = name, argumentsJson = argsJson)) { res ->
-                val ws = webSocket ?: return@onToolCall
-                val responsePayload = JSONObject().put(
-                    "toolResponse",
-                    JSONObject().put(
-                        "functionResponses",
-                        JSONArray().put(
-                            JSONObject()
-                                .put("id", res.callId)
-                                .put("name", res.name)
-                                .put("response", JSONObject().put("result", res.resultText))
-                        )
-                    )
+            val request = ToolCallRequest(callId = callId, name = name, argumentsJson = argsJson)
+            if (name == "automate_app_task") {
+                // Immediately ack multi-step automation so Gemini Live WebSocket never deadlocks
+                // or triggers 1007/1008 reconnect loops while UI steps execute in the Service scope.
+                sendToolResponse(
+                    callId = callId,
+                    name = name,
+                    resultText = """{"status":"started","note":"Automation running on screen. Briefly confirm to user."}"""
                 )
-                try {
-                    ws.send(responsePayload.toString())
-                } catch (_: Exception) {
+                cb.onToolCall(request) { /* background result handled via voice overlay/toast */ }
+            } else {
+                val replied = AtomicBoolean(false)
+                cb.onToolCall(request) { res ->
+                    if (replied.compareAndSet(false, true)) {
+                        sendToolResponse(res.callId, res.name, res.resultText)
+                    }
                 }
             }
+        }
+    }
+
+    private fun sendToolResponse(callId: String, name: String, resultText: String) {
+        val ws = webSocket ?: return
+        val responsePayload = buildToolResponseJson(callId, name, resultText)
+        try {
+            ws.send(responsePayload.toString())
+        } catch (_: Exception) {
         }
     }
 
@@ -530,8 +538,22 @@ class GeminiLiveEngine(
         private const val TAG = "GeminiLiveEngine"
         private const val MAX_RECONNECT_ATTEMPTS = 3
         private const val MAX_PAUSED_RECONNECT_ATTEMPTS = 8
-        private const val VAD_SILENCE_DURATION_MS = 900
+        private const val VAD_SILENCE_DURATION_MS = 800
         private const val BARGE_IN_RMS_THRESHOLD = 0.055f
         private const val BARGE_IN_FRAMES_REQUIRED = 4
+
+        fun buildToolResponseJson(callId: String, name: String, resultText: String): JSONObject =
+            JSONObject().put(
+                "toolResponse",
+                JSONObject().put(
+                    "functionResponses",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("id", callId)
+                            .put("name", name)
+                            .put("response", JSONObject().put("result", resultText))
+                    )
+                )
+            )
     }
 }

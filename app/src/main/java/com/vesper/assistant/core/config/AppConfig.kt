@@ -13,6 +13,16 @@ enum class ApiMode(val id: String, val label: String) {
     }
 }
 
+enum class ExecutionMode(val id: String, val label: String) {
+    FAST("fast", "Fast"),
+    BG("bg", "BG");
+
+    companion object {
+        fun fromId(id: String?): ExecutionMode =
+            entries.firstOrNull { it.id == id } ?: FAST
+    }
+}
+
 enum class VoiceProvider(
     val id: String,
     val displayName: String,
@@ -95,7 +105,12 @@ data class AppConfig(
     val speechSpeed: Float = 1.0f,
     val savedKeyProviders: Set<String> = emptySet(),
     val hasCustomKey: Boolean = false,
-    val savedProviders: List<SavedProviderProfile> = emptyList()
+    val savedProviders: List<SavedProviderProfile> = emptyList(),
+    val executionMode: ExecutionMode = ExecutionMode.FAST,
+    val hasCompletedOnboarding: Boolean = false,
+    val floatingTriggerEnabled: Boolean = false,
+    val visionDailyCap: Int = DEFAULT_VISION_DAILY_CAP,
+    val memoryEnabled: Boolean = true
 ) {
     val activeModel: String
         get() = if (apiMode == ApiMode.CUSTOM) {
@@ -175,6 +190,7 @@ data class AppConfig(
         const val DEFAULT_CUSTOM_TIMEOUT_SEC = 25
         const val MIN_CUSTOM_TIMEOUT_SEC = 15
         const val MAX_CUSTOM_TIMEOUT_SEC = 60
+        const val DEFAULT_VISION_DAILY_CAP = 40
 
         fun isVoiceOnlyModel(provider: VoiceProvider, model: String): Boolean {
             val lower = model.lowercase()

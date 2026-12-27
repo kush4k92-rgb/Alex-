@@ -10,6 +10,7 @@ import com.vesper.assistant.core.config.ProviderRouter
 import com.vesper.assistant.core.config.SavedProviderProfile
 import com.vesper.assistant.core.config.VoiceProvider
 import com.vesper.assistant.core.personas.PersonaManager
+import com.vesper.assistant.core.personas.PersonaProfile
 import com.vesper.assistant.core.phone_control.ToolCallRequest
 import com.vesper.assistant.core.phone_control.ToolCallResult
 import com.vesper.assistant.core.voices.VoicePreviewPlayer
@@ -66,6 +67,16 @@ class VoiceSessionController(
     private var sessionConfigSnapshot: AppConfig? = null
     private var onExternalEndCall: (() -> Unit)? = null
     private var toolCallHandler: ((ToolCallRequest, (ToolCallResult) -> Unit) -> Unit)? = null
+    private var memoriesProvider: (() -> List<String>)? = null
+    private var personaResolver: ((String?) -> PersonaProfile)? = null
+    private val networkMonitor = NetworkMonitor(appContext) { transportLabel ->
+        val cfg = sessionConfigSnapshot ?: return@NetworkMonitor
+        val activeState = _callState.value
+        if (!activeState.isActive || candidateQueue.isEmpty()) return@NetworkMonitor
+        val idx = activeCandidateIndex.coerceIn(0, candidateQueue.lastIndex)
+        _failoverNotice.value = "Network switched ($transportLabel) • Reconnected"
+        launchCandidate(candidateQueue[idx], cfg, isFailover = false)
+    }
 
     var sessionStartedAtMs: Long = 0L
         private set
@@ -85,6 +96,14 @@ class VoiceSessionController(
 
     fun setToolCallHandler(handler: ((ToolCallRequest, (ToolCallResult) -> Unit) -> Unit)?) {
         toolCallHandler = handler
+    }
+
+    fun setMemoriesProvider(provider: (() -> List<String>)?) {
+        memoriesProvider = provider
+    }
+
+    fun setPersonaResolver(resolver: ((String?) -> PersonaProfile)?) {
+        personaResolver = resolver
     }
 
     fun clearFailoverNotice() {
@@ -108,6 +127,7 @@ class VoiceSessionController(
             sessionStartedAtMs = System.currentTimeMillis()
             _isMuted.value = false
             _transcript.value = emptyList()
+            networkMonitor.start()
             launchCandidate(queued[0], config, isFailover = false)
             return true
         }
@@ -163,6 +183,7 @@ class VoiceSessionController(
             personaId = config.selectedPersonaId,
             hasApiKey = apiKey.isNotBlank()
         )
+        networkMonitor.start()
         launchCandidate(legacyProfile, config, isFailover = false, overrideApiKey = apiKey)
         return true
     }
@@ -185,12 +206,14 @@ class VoiceSessionController(
         }
 
         val voice = VoiceRegistry.findById(config.selectedVoiceId)
-        val persona = PersonaManager.findById(profile.personaId)
+        val persona = personaResolver?.invoke(profile.personaId) ?: PersonaManager.findById(profile.personaId)
+        val memories = memoriesProvider?.invoke().orEmpty()
         val instruction = PersonaManager.buildSystemInstruction(
             persona = persona,
             voice = voice,
             isVoiceMode = true,
-            customContext = sessionContextSummary
+            customContext = sessionContextSummary,
+            userMemories = memories
         )
 
         val engine: VoiceEngine = if (profile.apiMode == ApiMode.CUSTOM) {
@@ -338,6 +361,7 @@ class VoiceSessionController(
         } else 0L
 
         _isAutomationPaused.value = false
+        networkMonitor.stop()
         stopEngineOnly(resetCallState = true)
         VesperVoiceForegroundService.stop(appContext)
         sessionStartedAtMs = 0L
@@ -431,6 +455,20 @@ class VoiceSessionController(
     fun previewVoice(voice: VoiceProfile) {
         if (_callState.value.isActive) endSession()
         val cfg = configRepository.config.value
+        val candidates = providerRouter.buildVoiceCandidates(cfg.savedProviders)
+        if (candidates.isNotEmpty()) {
+            previewPlayer.previewWithFailover(
+                voice = voice,
+                candidates = candidates,
+                resolveApiKey = { profile ->
+                    configRepository.getSavedProviderApiKey(profile.id).ifBlank {
+                        if (profile.apiMode == ApiMode.DIRECT) configRepository.getDirectApiKey(profile.directProvider)
+                        else configRepository.getCustomApiKey()
+                    }
+                }
+            )
+            return
+        }
         val apiKey = configRepository.getApiKey(cfg.provider, cfg.apiMode)
         previewPlayer.preview(
             voice = voice,
@@ -503,6 +541,7 @@ class VoiceSessionController(
 
     fun release() {
         _isAutomationPaused.value = false
+        networkMonitor.stop()
         stopEngineOnly()
         VesperVoiceForegroundService.stop(appContext)
         previewPlayer.release()

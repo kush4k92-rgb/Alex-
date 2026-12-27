@@ -417,20 +417,22 @@ object PhoneControlTools {
     }
 
     fun openWhatsAppChat(context: Context, targetNumber: String, prefillText: String? = null): ToolExecutionResult {
-        val cleanDigits = targetNumber.filter { it.isDigit() }
-        if (cleanDigits.length < 7) {
-            return ToolExecutionResult(false, "Invalid phone number for WhatsApp chat.")
-        }
-        val international = if (cleanDigits.length == 10) "91$cleanDigits" else cleanDigits
-        val encodedText = if (!prefillText.isNullOrBlank()) {
-            "&text=${URLEncoder.encode(prefillText, "UTF-8")}"
-        } else ""
-        val uri = Uri.parse("https://api.whatsapp.com/send?phone=$international$encodedText")
+        val countryIso = detectCountryIso(context)
+        val deepLink = buildWhatsAppDeepLink(targetNumber, prefillText, countryIso)
+            ?: return ToolExecutionResult(false, "Invalid phone number for WhatsApp chat.")
+        val uri = Uri.parse(deepLink)
 
-        val packagesToTry = listOf("com.whatsapp", "com.whatsapp.w4b", null)
+        val packagesToTry = listOf("com.whatsapp", "com.whatsapp.w4b")
         for (pkg in packagesToTry) {
+            val isInstalled = try {
+                context.packageManager.getPackageInfo(pkg, 0)
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (!isInstalled) continue
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
-                if (pkg != null) setPackage(pkg)
+                setPackage(pkg)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (launchIntentSafely(context, intent)) {
@@ -441,7 +443,78 @@ object PhoneControlTools {
                 )
             }
         }
+        val fallbackIntent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (launchIntentSafely(context, fallbackIntent)) {
+            return ToolExecutionResult(
+                true,
+                if (prefillText.isNullOrBlank()) "Opened WhatsApp chat for $targetNumber."
+                else "Opened WhatsApp chat for $targetNumber with your message ready."
+            )
+        }
         return ToolExecutionResult(false, "WhatsApp doesn't appear to be installed on this device.")
+    }
+
+    fun detectCountryIso(context: Context): String {
+        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager
+        val sim = tm?.simCountryIso?.takeIf { it.length == 2 }
+        val net = tm?.networkCountryIso?.takeIf { it.length == 2 }
+        return (sim ?: net ?: Locale.getDefault().country).uppercase(Locale.ROOT)
+    }
+
+    fun normalizeToE164Digits(rawNumber: String, countryIso: String = "IN"): String {
+        val trimmed = rawNumber.trim()
+        val digits = trimmed.filter { it.isDigit() }
+        if (digits.length < 7) return ""
+        if (trimmed.startsWith("+") || digits.length >= 11) {
+            return digits.trimStart('0')
+        }
+        val cc = when (countryIso.uppercase(Locale.ROOT)) {
+            "IN" -> "91"
+            "US", "CA" -> "1"
+            "GB" -> "44"
+            "AU" -> "61"
+            "AE" -> "971"
+            "SG" -> "65"
+            "DE" -> "49"
+            "FR" -> "33"
+            else -> "91"
+        }
+        val local = if (digits.length == 10) digits else digits.trimStart('0')
+        return if (local.length == 10) "$cc$local" else digits
+    }
+
+    fun buildWhatsAppDeepLink(rawNumber: String, prefillText: String? = null, countryIso: String = "IN"): String? {
+        val e164 = normalizeToE164Digits(rawNumber, countryIso)
+        if (e164.length < 10) return null
+        val encodedText = if (!prefillText.isNullOrBlank()) {
+            "&text=${URLEncoder.encode(prefillText, "UTF-8")}"
+        } else ""
+        return "https://api.whatsapp.com/send?phone=$e164$encodedText"
+    }
+
+    fun tryLaunchFastDeepLink(context: Context, appQuery: String, searchOrQuery: String): Boolean {
+        val app = appQuery.lowercase(Locale.ROOT)
+        val q = searchOrQuery.trim()
+        if (q.isEmpty()) return false
+        val encoded = URLEncoder.encode(q, "UTF-8")
+        val intent = when {
+            app.contains("youtube") || app == "yt" ->
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")).setPackage("com.google.android.youtube")
+            app.contains("play") || app.contains("store") ->
+                Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q=$encoded&c=apps")).setPackage("com.android.vending")
+            app.contains("map") ->
+                Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=$encoded")).setPackage("com.google.android.apps.maps")
+            app.contains("chrome") || app.contains("browser") ->
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$encoded")).setPackage("com.android.chrome")
+            app.contains("spotify") ->
+                Intent(Intent.ACTION_VIEW, Uri.parse("spotify:search:$encoded")).setPackage("com.spotify.music")
+            app.contains("telegram") ->
+                Intent(Intent.ACTION_VIEW, Uri.parse("tg://resolve?domain=$encoded")).setPackage("org.telegram.messenger")
+            app.contains("instagram") || app == "insta" ->
+                Intent(Intent.ACTION_VIEW, Uri.parse("https://www.instagram.com/$encoded/")).setPackage("com.instagram.android")
+            else -> null
+        } ?: return false
+        return launchIntentSafely(context, intent)
     }
 
     @SuppressLint("MissingPermission")

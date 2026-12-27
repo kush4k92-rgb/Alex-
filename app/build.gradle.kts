@@ -16,8 +16,11 @@ android {
     applicationId = "com.vesper.assistant"
     minSdk = 24
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 2
+    versionName = "2.0.0"
+
+    buildConfigField("String", "LICENSE_VERIFY_URL", "\"\"")
+    buildConfigField("String", "UPDATE_MANIFEST_URL", "\"\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -67,6 +70,11 @@ android {
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
+  }
+  packaging {
+    resources {
+      excludes += setOf(".aistudio/**", "public/**")
+    }
   }
 }
 
