@@ -48,7 +48,8 @@ class SessionRepository(context: Context) {
                             add(
                                 SessionMessage(
                                     role = m.optString("role", "user"),
-                                    text = m.optString("text", "")
+                                    text = m.optString("text", ""),
+                                    attachmentName = m.optString("attachmentName").takeIf { it.isNotBlank() }
                                 )
                             )
                         }
@@ -76,11 +77,13 @@ class SessionRepository(context: Context) {
         list.forEach { rec ->
             val msgArray = JSONArray()
             rec.messages.forEach { m ->
-                msgArray.put(
-                    JSONObject()
-                        .put("role", m.role)
-                        .put("text", m.text)
-                )
+                val obj = JSONObject()
+                    .put("role", m.role)
+                    .put("text", m.text)
+                if (!m.attachmentName.isNullOrBlank()) {
+                    obj.put("attachmentName", m.attachmentName)
+                }
+                msgArray.put(obj)
             }
             array.put(
                 JSONObject()

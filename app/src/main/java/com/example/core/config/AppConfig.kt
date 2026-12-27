@@ -17,26 +17,55 @@ enum class VoiceProvider(
     val id: String,
     val displayName: String,
     val badgeLetter: String,
-    val defaultModel: String,
+    val defaultVoiceModel: String,
+    val defaultChatModel: String,
     val defaultModels: List<String>,
-    val keyPlaceholder: String
+    val keyPlaceholder: String,
+    val supportsLiveVoice: Boolean
 ) {
     GOOGLE_GEMINI(
         id = "google_gemini",
         displayName = "Google Gemini",
         badgeLetter = "G",
-        defaultModel = "gemini-live-1",
-        defaultModels = listOf("gemini-live-1", "gemini-4-live"),
-        keyPlaceholder = "Enter Google Gemini API key"
+        defaultVoiceModel = "gemini-live-1",
+        defaultChatModel = "gemini-4-hydrogen",
+        defaultModels = listOf("gemini-live-1", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-4-live"),
+        keyPlaceholder = "Enter Google Gemini API key",
+        supportsLiveVoice = true
     ),
     OPENAI(
         id = "openai",
         displayName = "OpenAI",
         badgeLetter = "O",
-        defaultModel = "gpt-realtime",
-        defaultModels = listOf("gpt-realtime", "gpt-realtime-2", "gpt-4o-realtime-preview"),
-        keyPlaceholder = "Enter OpenAI API key"
+        defaultVoiceModel = "gpt-realtime",
+        defaultChatModel = "gpt-4.1-mini",
+        defaultModels = listOf("gpt-realtime", "gpt-realtime-2", "gpt-4.1-mini", "gpt-4o"),
+        keyPlaceholder = "Enter OpenAI API key",
+        supportsLiveVoice = true
+    ),
+    ANTHROPIC(
+        id = "anthropic",
+        displayName = "Anthropic",
+        badgeLetter = "A",
+        defaultVoiceModel = "",
+        defaultChatModel = "claude-sonnet-4-5",
+        defaultModels = listOf("claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-1"),
+        keyPlaceholder = "Enter Anthropic API key",
+        supportsLiveVoice = false
+    ),
+    OPENROUTER(
+        id = "openrouter",
+        displayName = "OpenRouter",
+        badgeLetter = "R",
+        defaultVoiceModel = "",
+        defaultChatModel = "google/gemini-2.5-flash",
+        defaultModels = listOf("openai/gpt-4.1-mini", "anthropic/claude-sonnet-4.5"),
+        keyPlaceholder = "Enter OpenRouter API key",
+        supportsLiveVoice = false
     );
+
+    val defaultModel: String
+        get() = if (supportsLiveVoice) defaultVoiceModel else defaultChatModel
 
     companion object {
         fun fromId(id: String?): VoiceProvider =
@@ -45,37 +74,55 @@ enum class VoiceProvider(
 }
 
 /**
- * Immutable persisted application configuration.
- * Automated engine tuning (VAD, instant barge-in, auto-reconnect, AEC) is always active.
+ * Immutable persisted app configuration.
+ * VAD, instant barge-in, auto-reconnect, and AEC are always automated in the background.
  */
 data class AppConfig(
     val apiMode: ApiMode = ApiMode.DIRECT,
     val provider: VoiceProvider = VoiceProvider.GOOGLE_GEMINI,
     val customBaseUrl: String = "",
-    val geminiModel: String = VoiceProvider.GOOGLE_GEMINI.defaultModel,
-    val openAiModel: String = VoiceProvider.OPENAI.defaultModel,
+    val selectedModelsByProvider: Map<String, String> = emptyMap(),
+    val detectedModels: List<String> = emptyList(),
     val selectedVoiceId: String = VoiceRegistry.defaultVoice.id,
     val selectedPersonaId: String = PersonaManager.defaultPersona.id,
-    val showLiveCaptions: Boolean = true,
-    val detectedModels: List<String> = emptyList(),
-    val hasGeminiKey: Boolean = false,
-    val hasOpenAiKey: Boolean = false,
+    val outputVolume: Float = 1.0f,
+    val speechSpeed: Float = 1.0f,
+    val savedKeyProviders: Set<String> = emptySet(),
     val hasCustomKey: Boolean = false
 ) {
     val activeModel: String
-        get() = when (provider) {
-            VoiceProvider.GOOGLE_GEMINI -> geminiModel.ifBlank { provider.defaultModel }
-            VoiceProvider.OPENAI -> openAiModel.ifBlank { provider.defaultModel }
+        get() = selectedModelsByProvider[provider.id]?.takeIf { it.isNotBlank() }
+            ?: provider.defaultModel
+
+    val activeChatModel: String
+        get() {
+            val selected = activeModel
+            if (provider == VoiceProvider.GOOGLE_GEMINI && selected.contains("live", ignoreCase = true)) {
+                return provider.defaultChatModel
+            }
+            if (provider == VoiceProvider.OPENAI && selected.contains("realtime", ignoreCase = true)) {
+                return provider.defaultChatModel
+            }
+            return selected
+        }
+
+    val activeVoiceModel: String
+        get() {
+            val selected = activeModel
+            if (provider == VoiceProvider.GOOGLE_GEMINI && !selected.contains("live", ignoreCase = true)) {
+                return provider.defaultVoiceModel
+            }
+            if (provider == VoiceProvider.OPENAI && !selected.contains("realtime", ignoreCase = true)) {
+                return provider.defaultVoiceModel
+            }
+            return selected
         }
 
     val hasActiveApiKey: Boolean
-        get() = when {
-            apiMode == ApiMode.CUSTOM -> hasCustomKey || when (provider) {
-                VoiceProvider.GOOGLE_GEMINI -> hasGeminiKey
-                VoiceProvider.OPENAI -> hasOpenAiKey
-            }
-            provider == VoiceProvider.GOOGLE_GEMINI -> hasGeminiKey
-            else -> hasOpenAiKey
+        get() = if (apiMode == ApiMode.CUSTOM) {
+            hasCustomKey || provider.id in savedKeyProviders
+        } else {
+            provider.id in savedKeyProviders
         }
 
     val isConfigured: Boolean

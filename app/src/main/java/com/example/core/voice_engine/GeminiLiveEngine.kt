@@ -51,6 +51,8 @@ class GeminiLiveEngine(
     private val isSetupComplete = AtomicBoolean(false)
     private val isAssistantSpeaking = AtomicBoolean(false)
     private val isMuted = AtomicBoolean(false)
+    @Volatile private var outputVolume: Float = 1.0f
+    @Volatile private var speechSpeed: Float = 1.0f
     private val bargeInFrames = AtomicInteger(0)
     private val reconnectAttempts = AtomicInteger(0)
 
@@ -63,6 +65,8 @@ class GeminiLiveEngine(
         this.isAssistantSpeaking.set(false)
         this.bargeInFrames.set(0)
         this.reconnectAttempts.set(0)
+        this.outputVolume = config.outputVolume.coerceIn(0f, 1f)
+        this.speechSpeed = config.speechSpeed.coerceIn(0.75f, 1.50f)
 
         callbacks.onStateChanged(VoiceCallState.Connecting)
         connectWebSocket(config)
@@ -133,8 +137,8 @@ class GeminiLiveEngine(
                 Log.e(TAG, "Gemini WS failure code=$code msg=${t.message}", t)
                 if (code == 400 || code == 401 || code == 403 || code == 404) {
                     val message = when (code) {
-                        401, 403 -> "API key rejected. Update it in Settings."
-                        404 -> "Model '${config.model}' not found. Re-detect in Settings."
+                        401, 403 -> "API key rejected. Update it in AI Provider."
+                        404 -> "Model '${config.model}' not found. Re-detect in AI Provider."
                         else -> "Session rejected (HTTP $code)."
                     }
                     stopInternal(emitIdle = false)
@@ -285,6 +289,8 @@ class GeminiLiveEngine(
             onOutputAmplitude = { rms -> callbacks?.onOutputAmplitude(rms) }
         )
         pipeline.setMuted(isMuted.get())
+        pipeline.setOutputVolume(outputVolume)
+        pipeline.setSpeechSpeed(speechSpeed)
         if (!pipeline.start()) {
             stopInternal(emitIdle = false)
             callbacks?.onStateChanged(VoiceCallState.Error("Microphone unavailable. Check permission."))
@@ -331,6 +337,18 @@ class GeminiLiveEngine(
     override fun setMuted(muted: Boolean) {
         isMuted.set(muted)
         audioPipeline?.setMuted(muted)
+    }
+
+    override fun setOutputVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        outputVolume = clamped
+        audioPipeline?.setOutputVolume(clamped)
+    }
+
+    override fun setSpeechSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.75f, 1.50f)
+        speechSpeed = clamped
+        audioPipeline?.setSpeechSpeed(clamped)
     }
 
     override fun stop() = stopInternal(emitIdle = true)

@@ -66,7 +66,14 @@ class VoicePreviewPlayer {
         if (trimmedKey.isEmpty()) {
             _state.value = PreviewState.Error(
                 voice.id,
-                "Add your ${provider.displayName} API key in Settings first."
+                "Add your ${provider.displayName} API key in AI Provider first."
+            )
+            return
+        }
+        if (!provider.supportsLiveVoice) {
+            _state.value = PreviewState.Error(
+                voice.id,
+                "Select Google Gemini or OpenAI in AI Provider to preview voices."
             )
             return
         }
@@ -97,6 +104,9 @@ class VoicePreviewPlayer {
                         customBaseUrl = customBaseUrl,
                         apiKey = trimmedKey
                     )
+                    VoiceProvider.ANTHROPIC, VoiceProvider.OPENROUTER -> {
+                        throw IllegalStateException("Select Google Gemini or OpenAI in AI Provider to preview voices.")
+                    }
                 }
                 if (!isActive) return@launch
                 playPcm24k(voice.id, pcmBytes)

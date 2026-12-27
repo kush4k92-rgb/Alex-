@@ -7,6 +7,7 @@ import com.example.core.voice_engine.AudioPipeline
 import com.example.core.voices.VoiceGender
 import com.example.core.voices.VoiceRegistry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -36,18 +37,41 @@ class VesperCoreTest {
     }
 
     @Test
-    fun personaManagerContainsThreePersonasWithMultilingualFluidity() {
+    fun allFourProvidersExposeValidChatAndVoiceCapabilities() {
+        assertEquals(4, VoiceProvider.entries.size)
+        assertTrue(VoiceProvider.GOOGLE_GEMINI.supportsLiveVoice)
+        assertTrue(VoiceProvider.OPENAI.supportsLiveVoice)
+        assertFalse(VoiceProvider.ANTHROPIC.supportsLiveVoice)
+        assertFalse(VoiceProvider.OPENROUTER.supportsLiveVoice)
+        VoiceProvider.entries.forEach { provider ->
+            assertTrue(provider.defaultChatModel.isNotBlank())
+            assertTrue(provider.defaultModels.isNotEmpty())
+        }
+    }
+
+    @Test
+    fun personaManagerBuildsDistinctVoiceAndChatPrompts() {
         assertEquals(
             listOf("Senior Advisor", "Business Coach", "Strategy Mentor"),
             PersonaManager.personas.map { it.title }
         )
-        val prompt = PersonaManager.buildSystemInstruction(
+        val voicePrompt = PersonaManager.buildSystemInstruction(
             persona = PersonaManager.findById("business_coach"),
-            voice = VoiceRegistry.findById("marcus")
+            voice = VoiceRegistry.findById("marcus"),
+            isVoiceMode = true
         )
-        assertTrue(prompt.contains("Marcus"))
-        assertTrue(prompt.contains("20–25 years"))
-        assertTrue(prompt.contains("English, Hindi, or Hinglish"))
+        assertTrue(voicePrompt.contains("Marcus"))
+        assertTrue(voicePrompt.contains("VOICE DELIVERY"))
+        assertTrue(voicePrompt.contains("English, Hindi, or Hinglish"))
+
+        val chatPrompt = PersonaManager.buildSystemInstruction(
+            persona = PersonaManager.findById("strategy_mentor"),
+            voice = VoiceRegistry.findById("elena"),
+            isVoiceMode = false
+        )
+        assertTrue(chatPrompt.contains("Elena"))
+        assertTrue(chatPrompt.contains("CHAT DELIVERY"))
+        assertTrue(chatPrompt.contains("markdown"))
     }
 
     @Test

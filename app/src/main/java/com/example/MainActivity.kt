@@ -2,7 +2,6 @@ package com.example
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -12,28 +11,29 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.foundation.background
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.core.sessions.SessionRecord
+import com.example.ui.VesperScreen
 import com.example.ui.VesperViewModel
-import com.example.ui.components.SessionDetailSheet
-import com.example.ui.components.VesperBottomNavBar
-import com.example.ui.components.VesperTab
-import com.example.ui.screens.HubScreen
-import com.example.ui.screens.SettingsScreen
-import com.example.ui.screens.VoiceCallScreen
+import com.example.ui.components.MenuDrawer
+import com.example.ui.screens.ActiveVoiceScreen
+import com.example.ui.screens.AiHubScreen
+import com.example.ui.screens.AiProviderScreen
+import com.example.ui.screens.ChatView
+import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.VoiceStudioScreen
 import com.example.ui.theme.NavyBackground
 import com.example.ui.theme.VesperTheme
@@ -43,12 +43,11 @@ class MainActivity : ComponentActivity() {
     private val viewModel: VesperViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
-        )
         super.onCreate(savedInstanceState)
-
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(NavyBackground.toArgb()),
+            navigationBarStyle = SystemBarStyle.dark(Color.Transparent.toArgb())
+        )
         setContent {
             VesperTheme {
                 VesperApp(viewModel = viewModel)
@@ -61,156 +60,153 @@ class MainActivity : ComponentActivity() {
 private fun VesperApp(viewModel: VesperViewModel) {
     val context = LocalContext.current
 
+    val currentScreen by viewModel.currentScreen.collectAsStateWithLifecycle()
+    val isMenuOpen by viewModel.isMenuOpen.collectAsStateWithLifecycle()
     val config by viewModel.config.collectAsStateWithLifecycle()
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
-    val activeVoice by viewModel.activeVoice.collectAsStateWithLifecycle()
-    val activePersona by viewModel.activePersona.collectAsStateWithLifecycle()
+    val activeSessionId by viewModel.activeSessionId.collectAsStateWithLifecycle()
+    val messages by viewModel.messages.collectAsStateWithLifecycle()
+    val inputText by viewModel.inputText.collectAsStateWithLifecycle()
+    val pendingAttachment by viewModel.pendingAttachment.collectAsStateWithLifecycle()
+    val isChatStreaming by viewModel.isChatStreaming.collectAsStateWithLifecycle()
+
     val callState by viewModel.callState.collectAsStateWithLifecycle()
     val inputAmplitude by viewModel.inputAmplitude.collectAsStateWithLifecycle()
     val outputAmplitude by viewModel.outputAmplitude.collectAsStateWithLifecycle()
     val isMuted by viewModel.isMuted.collectAsStateWithLifecycle()
-    val transcript by viewModel.transcript.collectAsStateWithLifecycle()
     val bargeInPulse by viewModel.bargeInPulse.collectAsStateWithLifecycle()
     val previewState by viewModel.previewState.collectAsStateWithLifecycle()
-    val settingsAction by viewModel.settingsAction.collectAsStateWithLifecycle()
 
-    var activeTab by rememberSaveable { mutableStateOf(VesperTab.HUB) }
-    var selectedSession by remember { mutableStateOf<SessionRecord?>(null) }
-
-    var hasMicPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED
-        )
-    }
+    val isDetectingModels by viewModel.isDetectingModels.collectAsStateWithLifecycle()
+    val providerStatusMessage by viewModel.providerStatusMessage.collectAsStateWithLifecycle()
+    val providerStatusIsError by viewModel.providerStatusIsError.collectAsStateWithLifecycle()
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        hasMicPermission = granted
-        if (granted && config.isConfigured) {
-            activeTab = VesperTab.CALL
-            viewModel.startVoiceSession()
+        if (granted) {
+            viewModel.startActiveVoiceSession()
         }
     }
 
-    val startOrToggleCall = {
-        if (callState.isActive) {
-            viewModel.endVoiceSession()
-        } else if (!hasMicPermission) {
-            activeTab = VesperTab.CALL
-            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        } else if (!config.isConfigured) {
-            viewModel.clearSettingsAction()
-            activeTab = VesperTab.SETTINGS
+    val documentPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachDocument(uri)
+        }
+    }
+
+    val requestVoiceStart: () -> Unit = {
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            viewModel.startActiveVoiceSession()
         } else {
-            activeTab = VesperTab.CALL
-            viewModel.startVoiceSession()
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
-    if (activeTab != VesperTab.HUB) {
-        BackHandler {
-            viewModel.stopPreview()
-            activeTab = VesperTab.HUB
+    val openAttachmentPicker: () -> Unit = {
+        documentPickerLauncher.launch(arrayOf("image/*", "text/*", "application/pdf"))
+    }
+
+    BackHandler(enabled = isMenuOpen || currentScreen != VesperScreen.Home) {
+        if (isMenuOpen) {
+            viewModel.setMenuOpen(false)
+        } else if (currentScreen == VesperScreen.Chat) {
+            viewModel.newChat()
+        } else {
+            viewModel.navigateBack()
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(NavyBackground)
-    ) {
-        Box(modifier = Modifier.weight(1f)) {
-            when (activeTab) {
-                VesperTab.HUB -> {
-                    HubScreen(
-                        activeVoiceName = activeVoice.name,
-                        activePersonaTitle = activePersona.title,
-                        sessions = sessions,
-                        onStartVoiceCall = startOrToggleCall,
-                        onOpenVoiceStudio = { activeTab = VesperTab.VOICES },
-                        onOpenPersonaSettings = {
-                            viewModel.clearSettingsAction()
-                            activeTab = VesperTab.SETTINGS
-                        },
-                        onOpenSettings = {
-                            viewModel.clearSettingsAction()
-                            activeTab = VesperTab.SETTINGS
-                        },
-                        onSelectSession = { selectedSession = it }
-                    )
-                }
+    Box(modifier = Modifier.fillMaxSize()) {
+        AnimatedContent(
+            targetState = currentScreen,
+            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(150)) },
+            label = "vesper_screen"
+        ) { screen ->
+            when (screen) {
+                VesperScreen.Home -> HomeScreen(
+                    inputText = inputText,
+                    onInputChange = viewModel::updateInputText,
+                    attachment = pendingAttachment,
+                    onAttachClick = openAttachmentPicker,
+                    onRemoveAttachment = viewModel::clearAttachment,
+                    onOpenMenu = { viewModel.setMenuOpen(true) },
+                    onOpenAiHub = viewModel::openAiHub,
+                    onStartVoice = requestVoiceStart,
+                    onSendMessage = viewModel::sendMessage
+                )
 
-                VesperTab.CALL -> {
-                    VoiceCallScreen(
-                        activeVoiceName = activeVoice.name,
-                        activePersonaTitle = activePersona.title,
-                        callState = callState,
-                        inputAmplitude = inputAmplitude,
-                        outputAmplitude = outputAmplitude,
-                        isMuted = isMuted,
-                        showCaptions = config.showLiveCaptions,
-                        transcript = transcript,
-                        bargeInPulse = bargeInPulse,
-                        onPrimaryCallAction = startOrToggleCall,
-                        onToggleMute = viewModel::toggleMute,
-                        onToggleCaptions = viewModel::toggleCaptions,
-                        onOpenVoices = { activeTab = VesperTab.VOICES },
-                        onOpenSettings = {
-                            viewModel.clearSettingsAction()
-                            activeTab = VesperTab.SETTINGS
-                        }
-                    )
-                }
+                VesperScreen.Chat -> ChatView(
+                    messages = messages,
+                    inputText = inputText,
+                    isStreaming = isChatStreaming,
+                    onInputChange = viewModel::updateInputText,
+                    attachment = pendingAttachment,
+                    onAttachClick = openAttachmentPicker,
+                    onRemoveAttachment = viewModel::clearAttachment,
+                    onOpenMenu = { viewModel.setMenuOpen(true) },
+                    onOpenAiHub = viewModel::openAiHub,
+                    onStartVoice = requestVoiceStart,
+                    onSendMessage = viewModel::sendMessage
+                )
 
-                VesperTab.VOICES -> {
-                    VoiceStudioScreen(
-                        activeVoiceId = activeVoice.id,
-                        previewState = previewState,
-                        onSelectVoice = viewModel::selectVoice,
-                        onPreviewVoice = viewModel::previewVoice,
-                        onStopPreview = viewModel::stopPreview,
-                        onBack = { activeTab = VesperTab.HUB }
-                    )
-                }
+                VesperScreen.ActiveVoice -> ActiveVoiceScreen(
+                    callState = callState,
+                    inputAmplitude = inputAmplitude,
+                    outputAmplitude = outputAmplitude,
+                    isMuted = isMuted,
+                    bargeInPulse = bargeInPulse,
+                    outputVolume = config.outputVolume,
+                    speechSpeed = config.speechSpeed,
+                    onToggleMute = viewModel::toggleMute,
+                    onVoiceOff = viewModel::endActiveVoiceSession,
+                    onRetry = requestVoiceStart,
+                    onVolumeChange = viewModel::setOutputVolume,
+                    onSpeedChange = viewModel::setSpeechSpeed
+                )
 
-                VesperTab.SETTINGS -> {
-                    SettingsScreen(
-                        config = config,
-                        actionState = settingsAction,
-                        getSavedApiKey = viewModel::getSavedApiKey,
-                        onDetectModels = viewModel::detectModels,
-                        onSaveAndConnect = viewModel::saveAndConnect,
-                        onClearActionState = viewModel::clearSettingsAction,
-                        onBack = { activeTab = VesperTab.HUB }
-                    )
-                }
+                VesperScreen.AiHub -> AiHubScreen(
+                    onOpenAiProvider = viewModel::openAiProvider,
+                    onOpenVoiceStudio = viewModel::openVoiceStudio,
+                    onBack = viewModel::navigateBack
+                )
+
+                VesperScreen.AiProvider -> AiProviderScreen(
+                    config = config,
+                    isDetectingModels = isDetectingModels,
+                    statusMessage = providerStatusMessage,
+                    statusIsError = providerStatusIsError,
+                    onDetectModels = viewModel::detectModels,
+                    onSaveAndConnect = viewModel::saveAndConnect,
+                    onBack = viewModel::navigateBack
+                )
+
+                VesperScreen.VoiceStudio -> VoiceStudioScreen(
+                    activeVoiceId = config.selectedVoiceId,
+                    previewState = previewState,
+                    onSelectVoice = viewModel::selectVoice,
+                    onPreviewVoice = viewModel::previewVoice,
+                    onStopPreview = viewModel::stopPreview,
+                    onBack = viewModel::navigateBack
+                )
             }
         }
 
-        VesperBottomNavBar(
-            activeTab = activeTab,
-            onSelectTab = { tab ->
-                if (activeTab == VesperTab.VOICES && tab != VesperTab.VOICES) {
-                    viewModel.stopPreview()
-                }
-                if (tab == VesperTab.SETTINGS) {
-                    viewModel.clearSettingsAction()
-                }
-                activeTab = tab
-            }
-        )
-    }
-
-    selectedSession?.let { session ->
-        SessionDetailSheet(
-            session = session,
-            onDelete = {
-                viewModel.deleteSession(session.id)
-                selectedSession = null
-            },
-            onDismiss = { selectedSession = null }
+        // Slide-Out Menu Drawer overlay (Screen 4)
+        MenuDrawer(
+            visible = isMenuOpen,
+            sessions = sessions,
+            activeSessionId = activeSessionId,
+            onDismiss = { viewModel.setMenuOpen(false) },
+            onNewChat = viewModel::newChat,
+            onOpenSession = viewModel::openSession,
+            onDeleteSession = viewModel::deleteSession
         )
     }
 }

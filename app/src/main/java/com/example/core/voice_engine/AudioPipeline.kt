@@ -8,6 +8,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.PlaybackParams
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.util.Log
@@ -50,6 +51,8 @@ class AudioPipeline(
     private val isMuted = AtomicBoolean(false)
     private val isReleased = AtomicBoolean(false)
     private val playbackGeneration = AtomicInteger(0)
+    @Volatile private var currentVolume: Float = 1.0f
+    @Volatile private var currentSpeed: Float = 1.0f
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var previousSpeakerphone: Boolean = false
     private var audioModeConfigured = false
@@ -118,7 +121,9 @@ class AudioPipeline(
         }
 
         audioTrack = track
+        applyTrackVolume(track, currentVolume)
         track.play()
+        applyTrackSpeed(track, currentSpeed)
         recorder.startRecording()
 
         startPlaybackLoop(track)
@@ -245,6 +250,40 @@ class AudioPipeline(
 
     fun setMuted(muted: Boolean) {
         isMuted.set(muted)
+    }
+
+    fun setOutputVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        currentVolume = clamped
+        audioTrack?.let { applyTrackVolume(it, clamped) }
+    }
+
+    fun setSpeechSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.75f, 1.50f)
+        currentSpeed = clamped
+        audioTrack?.let { applyTrackSpeed(it, clamped) }
+    }
+
+    private fun applyTrackVolume(track: AudioTrack, volume: Float) {
+        try {
+            if (track.state == AudioTrack.STATE_INITIALIZED) {
+                track.setVolume(volume)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun applyTrackSpeed(track: AudioTrack, speed: Float) {
+        try {
+            if (track.state == AudioTrack.STATE_INITIALIZED) {
+                val params = PlaybackParams().apply {
+                    this.speed = speed
+                    this.pitch = 1.0f
+                }
+                track.playbackParams = params
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "AudioTrack speed update unsupported on device: ${e.message}")
+        }
     }
 
     fun release() {

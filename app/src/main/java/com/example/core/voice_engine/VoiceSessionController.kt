@@ -5,9 +5,6 @@ import com.example.core.config.AppConfig
 import com.example.core.config.ConfigRepository
 import com.example.core.config.VoiceProvider
 import com.example.core.personas.PersonaManager
-import com.example.core.sessions.SessionMessage
-import com.example.core.sessions.SessionRecord
-import com.example.core.sessions.SessionRepository
 import com.example.core.voices.VoicePreviewPlayer
 import com.example.core.voices.VoiceProfile
 import com.example.core.voices.VoiceRegistry
@@ -17,13 +14,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * Coordinates live streaming voice calls, studio voice previews, and automatic session saving.
+ * Coordinates live streaming voice sessions and studio voice previews.
  * Guarantees strict mutual exclusion so live calls and preview audio never overlap.
+ * Applies real-time output volume and speech speed changes to the active engine.
  */
 class VoiceSessionController(
     context: Context,
-    private val configRepository: ConfigRepository,
-    private val sessionRepository: SessionRepository
+    private val configRepository: ConfigRepository
 ) {
     private val appContext = context.applicationContext
     private var activeEngine: VoiceEngine? = null
@@ -47,36 +44,49 @@ class VoiceSessionController(
     private val _bargeInPulse = MutableStateFlow(0L)
     val bargeInPulse: StateFlow<Long> = _bargeInPulse.asStateFlow()
 
-    private var sessionStartedAtMs: Long = 0L
-    private var sessionVoiceName: String = VoiceRegistry.defaultVoice.name
-    private var sessionPersonaTitle: String = PersonaManager.defaultPersona.title
+    var sessionStartedAtMs: Long = 0L
+        private set
 
-    fun startSession(config: AppConfig = configRepository.config.value) {
+    fun startSession(
+        config: AppConfig = configRepository.config.value,
+        conversationContext: String = ""
+    ): Boolean {
         previewPlayer.stop()
+        if (!config.provider.supportsLiveVoice) {
+            _callState.value = VoiceCallState.Error(
+                message = "Select Google Gemini or OpenAI in AI Provider for live voice.",
+                isAuthError = true
+            )
+            return false
+        }
         val apiKey = configRepository.getApiKey(config.provider, config.apiMode)
         if (apiKey.isBlank()) {
             _callState.value = VoiceCallState.Error(
-                message = "Add your ${config.provider.displayName} API key in Settings.",
+                message = "Add your ${config.provider.displayName} API key in AI Provider.",
                 isAuthError = true
             )
-            return
+            return false
         }
 
-        endSession(saveToHistory = false)
+        stopEngineOnly()
 
         val voice = VoiceRegistry.findById(config.selectedVoiceId)
         val persona = PersonaManager.findById(config.selectedPersonaId)
-        val instruction = PersonaManager.buildSystemInstruction(persona = persona, voice = voice)
+        val instruction = PersonaManager.buildSystemInstruction(
+            persona = persona,
+            voice = voice,
+            isVoiceMode = true,
+            customContext = conversationContext
+        )
 
         sessionStartedAtMs = System.currentTimeMillis()
-        sessionVoiceName = voice.name
-        sessionPersonaTitle = persona.title
         _isMuted.value = false
         _transcript.value = emptyList()
 
         val engine = when (config.provider) {
             VoiceProvider.GOOGLE_GEMINI -> GeminiLiveEngine(appContext)
             VoiceProvider.OPENAI -> OpenAiRealtimeEngine(appContext)
+            VoiceProvider.ANTHROPIC, VoiceProvider.OPENROUTER -> return false
         }
         activeEngine = engine
 
@@ -85,10 +95,12 @@ class VoiceSessionController(
                 apiMode = config.apiMode,
                 provider = config.provider,
                 customBaseUrl = config.customBaseUrl,
-                model = config.activeModel,
+                model = config.activeVoiceModel,
                 apiKey = apiKey,
                 voice = voice,
-                systemInstruction = instruction
+                systemInstruction = instruction,
+                outputVolume = config.outputVolume,
+                speechSpeed = config.speechSpeed
             ),
             callbacks = object : VoiceEngineCallbacks {
                 override fun onStateChanged(state: VoiceCallState) {
@@ -117,32 +129,27 @@ class VoiceSessionController(
                 }
             }
         )
+        return true
     }
 
-    fun endSession(saveToHistory: Boolean = true) {
-        val currentTranscript = _transcript.value.filter { it.text.isNotBlank() }
+    /**
+     * Stops the active voice engine and returns finalized transcript entries plus duration.
+     */
+    fun endSession(): Pair<List<TranscriptEntry>, Long> {
+        val currentTranscript = _transcript.value
+            .map { it.copy(text = it.text.trim(), isPartial = false) }
+            .filter { it.text.isNotBlank() }
         val durationSec = if (sessionStartedAtMs > 0L) {
             ((System.currentTimeMillis() - sessionStartedAtMs) / 1000L).coerceAtLeast(1L)
         } else 0L
 
-        if (saveToHistory && sessionStartedAtMs > 0L && (currentTranscript.isNotEmpty() || durationSec >= 5L)) {
-            val firstUser = currentTranscript.firstOrNull { it.role == TranscriptRole.USER }?.text
-            val record = SessionRecord(
-                title = SessionRecord.deriveTitle(firstUser, sessionPersonaTitle),
-                timestampMs = sessionStartedAtMs,
-                durationSeconds = durationSec,
-                voiceName = sessionVoiceName,
-                personaTitle = sessionPersonaTitle,
-                messages = currentTranscript.map {
-                    SessionMessage(
-                        role = if (it.role == TranscriptRole.USER) "user" else "assistant",
-                        text = it.text.trim()
-                    )
-                }
-            )
-            sessionRepository.saveSession(record)
-        }
+        stopEngineOnly()
+        sessionStartedAtMs = 0L
+        _transcript.value = emptyList()
+        return currentTranscript to durationSec
+    }
 
+    private fun stopEngineOnly() {
         val engine = activeEngine
         activeEngine = null
         when (engine) {
@@ -150,7 +157,6 @@ class VoiceSessionController(
             is OpenAiRealtimeEngine -> engine.release()
             else -> engine?.stop()
         }
-        sessionStartedAtMs = 0L
         _inputAmplitude.value = 0f
         _outputAmplitude.value = 0f
         _isMuted.value = false
@@ -164,8 +170,20 @@ class VoiceSessionController(
         if (next) _inputAmplitude.value = 0f
     }
 
+    fun setOutputVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        configRepository.setOutputVolume(clamped)
+        activeEngine?.setOutputVolume(clamped)
+    }
+
+    fun setSpeechSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.75f, 1.50f)
+        configRepository.setSpeechSpeed(clamped)
+        activeEngine?.setSpeechSpeed(clamped)
+    }
+
     fun previewVoice(voice: VoiceProfile) {
-        if (_callState.value.isActive) endSession(saveToHistory = true)
+        if (_callState.value.isActive) endSession()
         val cfg = configRepository.config.value
         val apiKey = configRepository.getApiKey(cfg.provider, cfg.apiMode)
         previewPlayer.preview(
@@ -205,7 +223,7 @@ class VoiceSessionController(
                         role = role,
                         text = text.trimStart(),
                         isPartial = !isFinal
-                    )).takeLast(60)
+                    )).takeLast(80)
                 }
                 else -> current
             }
@@ -222,7 +240,7 @@ class VoiceSessionController(
     }
 
     fun release() {
-        endSession(saveToHistory = true)
+        stopEngineOnly()
         previewPlayer.release()
     }
 }

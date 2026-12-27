@@ -8,7 +8,8 @@ import java.util.UUID
 
 data class SessionMessage(
     val role: String, // "user" or "assistant"
-    val text: String
+    val text: String,
+    val attachmentName: String? = null
 )
 
 data class SessionRecord(

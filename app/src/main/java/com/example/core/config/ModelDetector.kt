@@ -13,10 +13,6 @@ sealed interface ModelDetectResult {
     data class Failure(val message: String) : ModelDetectResult
 }
 
-/**
- * Queries Direct or Custom API endpoints to automatically discover and validate
- * real-time voice models for the configured API key.
- */
 object ModelDetector {
 
     private val client = OkHttpClient.Builder()
@@ -34,38 +30,40 @@ object ModelDetector {
         if (trimmedKey.isEmpty()) {
             return@withContext ModelDetectResult.Failure("Enter an API key first.")
         }
-        val normalizedBase = customBaseUrl.trim().trimEnd('/')
-        if (apiMode == ApiMode.CUSTOM && (normalizedBase.isEmpty() || !normalizedBase.startsWith("https://"))) {
-            return@withContext ModelDetectResult.Failure("Enter a valid https:// Base URL for Custom API.")
+        val base = customBaseUrl.trim().trimEnd('/')
+        if (apiMode == ApiMode.CUSTOM && (base.isEmpty() || !base.startsWith("https://"))) {
+            return@withContext ModelDetectResult.Failure("Enter a valid https:// Base URL.")
         }
 
         val startedNs = System.nanoTime()
         try {
             val request = when {
-                apiMode == ApiMode.CUSTOM && provider == VoiceProvider.GOOGLE_GEMINI -> {
+                provider == VoiceProvider.GOOGLE_GEMINI -> {
                     val encoded = URLEncoder.encode(trimmedKey, "UTF-8")
+                    val root = if (apiMode == ApiMode.CUSTOM) base else "https://generativelanguage.googleapis.com"
+                    Request.Builder().url("$root/v1beta/models?pageSize=100&key=$encoded").get().build()
+                }
+                provider == VoiceProvider.ANTHROPIC -> {
+                    val root = if (apiMode == ApiMode.CUSTOM) base else "https://api.anthropic.com"
                     Request.Builder()
-                        .url("$normalizedBase/v1beta/models?pageSize=100&key=$encoded")
+                        .url("$root/v1/models")
+                        .addHeader("x-api-key", trimmedKey)
+                        .addHeader("anthropic-version", "2023-06-01")
                         .get()
                         .build()
                 }
-                apiMode == ApiMode.CUSTOM -> {
+                provider == VoiceProvider.OPENROUTER -> {
+                    val root = if (apiMode == ApiMode.CUSTOM) base else "https://openrouter.ai/api/v1"
                     Request.Builder()
-                        .url("$normalizedBase/models")
+                        .url("$root/models")
                         .addHeader("Authorization", "Bearer $trimmedKey")
                         .get()
                         .build()
                 }
-                provider == VoiceProvider.GOOGLE_GEMINI -> {
-                    val encoded = URLEncoder.encode(trimmedKey, "UTF-8")
-                    Request.Builder()
-                        .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=$encoded")
-                        .get()
-                        .build()
-                }
                 else -> {
+                    val root = if (apiMode == ApiMode.CUSTOM) base else "https://api.openai.com/v1"
                     Request.Builder()
-                        .url("https://api.openai.com/v1/models")
+                        .url("$root/models")
                         .addHeader("Authorization", "Bearer $trimmedKey")
                         .get()
                         .build()
@@ -76,70 +74,92 @@ object ModelDetector {
                 val latencyMs = (System.nanoTime() - startedNs) / 1_000_000L
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val serverMsg = parseErrorMessage(body)
+                    val err = parseErrorMessage(body)
                     val msg = when (response.code) {
-                        400, 401, 403 -> serverMsg ?: "API key rejected (HTTP ${response.code})."
+                        400, 401, 403 -> err ?: "API key rejected (HTTP ${response.code})."
                         404 -> "Models endpoint not found (HTTP 404)."
                         429 -> "Rate limit reached. Try again shortly."
-                        else -> serverMsg ?: "Connection failed (HTTP ${response.code})."
+                        else -> err ?: "Connection failed (HTTP ${response.code})."
                     }
                     return@withContext ModelDetectResult.Failure(msg)
                 }
 
-                val filtered = when (provider) {
-                    VoiceProvider.GOOGLE_GEMINI -> parseGeminiLiveModels(body)
-                    VoiceProvider.OPENAI -> parseOpenAiRealtimeModels(body)
+                val parsed = when (provider) {
+                    VoiceProvider.GOOGLE_GEMINI -> parseGeminiModels(body)
+                    VoiceProvider.OPENAI -> parseOpenAiModels(body)
+                    VoiceProvider.ANTHROPIC -> parseGenericDataModels(body)
+                    VoiceProvider.OPENROUTER -> parseGenericDataModels(body).take(40)
                 }
-                val finalModels = filtered.ifEmpty { provider.defaultModels }
-                ModelDetectResult.Success(models = finalModels, latencyMs = latencyMs)
+                ModelDetectResult.Success(
+                    models = parsed.ifEmpty { provider.defaultModels },
+                    latencyMs = latencyMs
+                )
             }
         } catch (e: Exception) {
             ModelDetectResult.Failure(e.localizedMessage ?: "Network unreachable.")
         }
     }
 
-    private fun parseGeminiLiveModels(json: String): List<String> = try {
+    private fun parseGeminiModels(json: String): List<String> = try {
         val arr = JSONObject(json).optJSONArray("models") ?: return emptyList()
-        val live = mutableListOf<String>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val rawName = obj.optString("name").removePrefix("models/")
-            val methods = obj.optJSONArray("supportedGenerationMethods")
-            val supportsBidi = methods != null && (0 until methods.length()).any {
-                methods.optString(it).equals("bidiGenerateContent", ignoreCase = true)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name").removePrefix("models/")
+                val methods = obj.optJSONArray("supportedGenerationMethods")
+                val hasBidi = methods != null && (0 until methods.length()).any {
+                    methods.optString(it).equals("bidiGenerateContent", ignoreCase = true)
+                }
+                val hasGen = methods != null && (0 until methods.length()).any {
+                    methods.optString(it).equals("generateContent", ignoreCase = true)
+                }
+                if (hasBidi || (hasGen && name.startsWith("gemini-"))) add(name)
             }
-            if (supportsBidi || rawName.contains("live", ignoreCase = true)) {
-                live.add(rawName)
-            }
-        }
-        live.distinct().sortedByDescending {
+        }.distinct().sortedByDescending {
             when {
                 it == "gemini-live-1" -> 100
-                it.contains("live") -> 50
-                else -> 10
+                it == "gemini-4-hydrogen" -> 95
+                it.contains("live") -> 90
+                it.contains("flash") -> 70
+                else -> 20
             }
-        }
+        }.take(30)
     } catch (_: Exception) {
         emptyList()
     }
 
-    private fun parseOpenAiRealtimeModels(json: String): List<String> = try {
+    private fun parseOpenAiModels(json: String): List<String> = try {
         val arr = JSONObject(json).optJSONArray("data") ?: return emptyList()
-        val realtime = mutableListOf<String>()
-        for (i in 0 until arr.length()) {
-            val id = arr.optJSONObject(i)?.optString("id").orEmpty()
-            if (id.contains("realtime", ignoreCase = true)) {
-                realtime.add(id)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val id = arr.optJSONObject(i)?.optString("id").orEmpty()
+                if (id.contains("realtime", ignoreCase = true) ||
+                    id.startsWith("gpt-4") ||
+                    id.startsWith("gpt-5")
+                ) {
+                    add(id)
+                }
             }
-        }
-        realtime.distinct().sortedByDescending {
+        }.distinct().sortedByDescending {
             when {
                 it == "gpt-realtime" -> 100
-                it == "gpt-realtime-2" -> 95
-                it.startsWith("gpt-realtime") -> 80
-                else -> 40
+                it.contains("realtime") -> 90
+                it.contains("mini") -> 60
+                else -> 30
             }
-        }
+        }.take(30)
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun parseGenericDataModels(json: String): List<String> = try {
+        val arr = JSONObject(json).optJSONArray("data") ?: return emptyList()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val id = arr.optJSONObject(i)?.optString("id").orEmpty()
+                if (id.isNotBlank()) add(id)
+            }
+        }.distinct()
     } catch (_: Exception) {
         emptyList()
     }

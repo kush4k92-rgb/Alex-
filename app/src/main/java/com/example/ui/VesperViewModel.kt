@@ -1,8 +1,15 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.chat_engine.ChatAttachment
+import com.example.core.chat_engine.ChatEngine
+import com.example.core.chat_engine.ChatMessage
+import com.example.core.chat_engine.ChatRole
 import com.example.core.config.ApiMode
 import com.example.core.config.AppConfig
 import com.example.core.config.ConfigRepository
@@ -10,126 +17,444 @@ import com.example.core.config.ModelDetectResult
 import com.example.core.config.ModelDetector
 import com.example.core.config.VoiceProvider
 import com.example.core.personas.PersonaManager
-import com.example.core.personas.PersonaProfile
+import com.example.core.sessions.SessionMessage
 import com.example.core.sessions.SessionRecord
 import com.example.core.sessions.SessionRepository
-import com.example.core.voice_engine.TranscriptEntry
+import com.example.core.voice_engine.TranscriptRole
 import com.example.core.voice_engine.VoiceCallState
 import com.example.core.voice_engine.VoiceSessionController
 import com.example.core.voices.PreviewState
 import com.example.core.voices.VoiceProfile
 import com.example.core.voices.VoiceRegistry
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
 
-sealed interface SettingsActionState {
-    data object Idle : SettingsActionState
-    data object DetectingModels : SettingsActionState
-    data object Saving : SettingsActionState
-    data class Success(val message: String) : SettingsActionState
-    data class Error(val message: String) : SettingsActionState
+sealed interface VesperScreen {
+    data object Home : VesperScreen
+    data object Chat : VesperScreen
+    data object ActiveVoice : VesperScreen
+    data object AiHub : VesperScreen
+    data object AiProvider : VesperScreen
+    data object VoiceStudio : VesperScreen
 }
 
 class VesperViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val configRepository = ConfigRepository(application)
-    private val sessionRepository = SessionRepository(application)
-    private val sessionController = VoiceSessionController(
-        context = application,
-        configRepository = configRepository,
-        sessionRepository = sessionRepository
+    private val appContext = application.applicationContext
+    val configRepository = ConfigRepository(appContext)
+    val sessionRepository = SessionRepository(appContext)
+    private val chatEngine = ChatEngine()
+    val voiceController = VoiceSessionController(
+        context = appContext,
+        configRepository = configRepository
     )
 
     val config: StateFlow<AppConfig> = configRepository.config
     val sessions: StateFlow<List<SessionRecord>> = sessionRepository.sessions
+    val callState: StateFlow<VoiceCallState> = voiceController.callState
+    val inputAmplitude: StateFlow<Float> = voiceController.inputAmplitude
+    val outputAmplitude: StateFlow<Float> = voiceController.outputAmplitude
+    val isMuted: StateFlow<Boolean> = voiceController.isMuted
+    val bargeInPulse: StateFlow<Long> = voiceController.bargeInPulse
+    val previewState: StateFlow<PreviewState> = voiceController.previewPlayer.state
 
-    val activeVoice: StateFlow<VoiceProfile> = config
-        .map { VoiceRegistry.findById(it.selectedVoiceId) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, VoiceRegistry.defaultVoice)
+    private val _currentScreen = MutableStateFlow<VesperScreen>(VesperScreen.Home)
+    val currentScreen: StateFlow<VesperScreen> = _currentScreen.asStateFlow()
 
-    val activePersona: StateFlow<PersonaProfile> = config
-        .map { PersonaManager.findById(it.selectedPersonaId) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, PersonaManager.defaultPersona)
+    private var returnScreenBeforeVoice: VesperScreen = VesperScreen.Home
+    private var returnScreenBeforeAiHub: VesperScreen = VesperScreen.Home
 
-    val callState: StateFlow<VoiceCallState> = sessionController.callState
-    val inputAmplitude: StateFlow<Float> = sessionController.inputAmplitude
-    val outputAmplitude: StateFlow<Float> = sessionController.outputAmplitude
-    val isMuted: StateFlow<Boolean> = sessionController.isMuted
-    val transcript: StateFlow<List<TranscriptEntry>> = sessionController.transcript
-    val bargeInPulse: StateFlow<Long> = sessionController.bargeInPulse
-    val previewState: StateFlow<PreviewState> = sessionController.previewPlayer.state
+    private val _isMenuOpen = MutableStateFlow(false)
+    val isMenuOpen: StateFlow<Boolean> = _isMenuOpen.asStateFlow()
 
-    private val _settingsAction = MutableStateFlow<SettingsActionState>(SettingsActionState.Idle)
-    val settingsAction: StateFlow<SettingsActionState> = _settingsAction.asStateFlow()
+    private val _activeSessionId = MutableStateFlow<String?>(null)
+    val activeSessionId: StateFlow<String?> = _activeSessionId.asStateFlow()
+    private var activeSessionStartedMs: Long = 0L
 
-    fun getSavedApiKey(provider: VoiceProvider, apiMode: ApiMode): String =
-        configRepository.getApiKey(provider, apiMode)
+    private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
 
-    fun startVoiceSession() {
-        sessionController.startSession(config.value)
+    private val _inputText = MutableStateFlow("")
+    val inputText: StateFlow<String> = _inputText.asStateFlow()
+
+    private val _pendingAttachment = MutableStateFlow<ChatAttachment?>(null)
+    val pendingAttachment: StateFlow<ChatAttachment?> = _pendingAttachment.asStateFlow()
+
+    private val _isChatStreaming = MutableStateFlow(false)
+    val isChatStreaming: StateFlow<Boolean> = _isChatStreaming.asStateFlow()
+
+    private val _isDetectingModels = MutableStateFlow(false)
+    val isDetectingModels: StateFlow<Boolean> = _isDetectingModels.asStateFlow()
+
+    private val _providerStatusMessage = MutableStateFlow<String?>(null)
+    val providerStatusMessage: StateFlow<String?> = _providerStatusMessage.asStateFlow()
+
+    private val _providerStatusIsError = MutableStateFlow(false)
+    val providerStatusIsError: StateFlow<Boolean> = _providerStatusIsError.asStateFlow()
+
+    private var chatJob: Job? = null
+
+    fun setMenuOpen(open: Boolean) {
+        _isMenuOpen.value = open
     }
 
-    fun endVoiceSession() {
-        sessionController.endSession(saveToHistory = true)
+    fun updateInputText(text: String) {
+        _inputText.value = text
     }
 
-    fun toggleMute() {
-        sessionController.toggleMute()
+    fun clearAttachment() {
+        _pendingAttachment.value = null
     }
 
-    fun toggleCaptions() {
-        configRepository.setShowLiveCaptions(!config.value.showLiveCaptions)
-    }
-
-    fun dismissCallError() {
-        sessionController.dismissError()
-    }
-
-    fun selectVoice(voice: VoiceProfile) {
-        val wasActive = callState.value.isActive
-        configRepository.setSelectedVoice(voice.id)
-        if (wasActive) {
-            sessionController.startSession(config.value.copy(selectedVoiceId = voice.id))
+    fun attachDocument(uri: Uri) {
+        viewModelScope.launch {
+            val attachment = withContext(Dispatchers.IO) { readAttachment(uri) }
+            if (attachment != null) {
+                _pendingAttachment.value = attachment
+            }
         }
     }
 
-    fun previewVoice(voice: VoiceProfile) {
-        sessionController.previewVoice(voice)
+    private fun readAttachment(uri: Uri): ChatAttachment? = try {
+        val resolver = appContext.contentResolver
+        val mimeType = resolver.getType(uri) ?: "application/octet-stream"
+        var displayName = "Attachment"
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                }
+            }
+        }
+        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        val cappedBytes = if (bytes.size > MAX_ATTACHMENT_BYTES) bytes.copyOf(MAX_ATTACHMENT_BYTES) else bytes
+        val isText = mimeType.startsWith("text/", ignoreCase = true) ||
+            mimeType.contains("json", ignoreCase = true) ||
+            mimeType.contains("xml", ignoreCase = true) ||
+            mimeType.contains("csv", ignoreCase = true)
+        ChatAttachment(
+            uriString = uri.toString(),
+            displayName = displayName,
+            mimeType = mimeType,
+            base64Data = if (!isText) Base64.encodeToString(cappedBytes, Base64.NO_WRAP) else null,
+            textContent = if (isText) cappedBytes.toString(Charsets.UTF_8).take(12_000) else null
+        )
+    } catch (_: Exception) {
+        null
     }
 
-    fun stopPreview() {
-        sessionController.stopPreview()
+    fun openAiHub() {
+        _isMenuOpen.value = false
+        val current = _currentScreen.value
+        if (current != VesperScreen.AiHub &&
+            current != VesperScreen.AiProvider &&
+            current != VesperScreen.VoiceStudio
+        ) {
+            returnScreenBeforeAiHub = current
+        }
+        _providerStatusMessage.value = null
+        _currentScreen.value = VesperScreen.AiHub
+    }
+
+    fun openAiProvider() {
+        _providerStatusMessage.value = null
+        _currentScreen.value = VesperScreen.AiProvider
+    }
+
+    fun openVoiceStudio() {
+        _currentScreen.value = VesperScreen.VoiceStudio
+    }
+
+    fun navigateBack() {
+        when (_currentScreen.value) {
+            VesperScreen.AiProvider, VesperScreen.VoiceStudio -> {
+                voiceController.stopPreview()
+                _currentScreen.value = VesperScreen.AiHub
+            }
+            VesperScreen.AiHub -> {
+                _currentScreen.value = returnScreenBeforeAiHub
+            }
+            VesperScreen.ActiveVoice -> {
+                endActiveVoiceSession()
+            }
+            VesperScreen.Chat -> {
+                if (_isMenuOpen.value) _isMenuOpen.value = false
+            }
+            VesperScreen.Home -> {
+                if (_isMenuOpen.value) _isMenuOpen.value = false
+            }
+        }
+    }
+
+    fun newChat() {
+        cancelChatStreaming()
+        _isMenuOpen.value = false
+        _activeSessionId.value = null
+        activeSessionStartedMs = 0L
+        _messages.value = emptyList()
+        _inputText.value = ""
+        _pendingAttachment.value = null
+        _currentScreen.value = VesperScreen.Home
+    }
+
+    fun openSession(record: SessionRecord) {
+        cancelChatStreaming()
+        _isMenuOpen.value = false
+        _activeSessionId.value = record.id
+        activeSessionStartedMs = record.timestampMs
+        _messages.value = record.messages.map {
+            ChatMessage(
+                role = if (it.role == "user") ChatRole.USER else ChatRole.ASSISTANT,
+                text = it.text,
+                attachmentName = it.attachmentName
+            )
+        }
+        _inputText.value = ""
+        _pendingAttachment.value = null
+        _currentScreen.value = VesperScreen.Chat
     }
 
     fun deleteSession(sessionId: String) {
         sessionRepository.deleteSession(sessionId)
+        if (_activeSessionId.value == sessionId) {
+            newChat()
+        }
+    }
+
+    fun sendMessage() {
+        val text = _inputText.value.trim()
+        val attachment = _pendingAttachment.value
+        if ((text.isEmpty() && attachment == null) || _isChatStreaming.value) return
+
+        val cfg = config.value
+        val apiKey = configRepository.getApiKey(cfg.provider, cfg.apiMode)
+        if (apiKey.isBlank()) {
+            val userMsg = ChatMessage(
+                role = ChatRole.USER,
+                text = text,
+                attachmentName = attachment?.displayName,
+                attachmentMimeType = attachment?.mimeType
+            )
+            val errMsg = ChatMessage(
+                role = ChatRole.ASSISTANT,
+                text = "Add your ${cfg.provider.displayName} API key in AI Provider to start chatting.",
+                isError = true
+            )
+            ensureSessionStarted()
+            _messages.update { it + userMsg + errMsg }
+            _inputText.value = ""
+            _pendingAttachment.value = null
+            _currentScreen.value = VesperScreen.Chat
+            return
+        }
+
+        ensureSessionStarted()
+        val userMsg = ChatMessage(
+            role = ChatRole.USER,
+            text = text,
+            attachmentName = attachment?.displayName,
+            attachmentMimeType = attachment?.mimeType
+        )
+        val assistantMsgId = UUID.randomUUID().toString()
+        val placeholderMsg = ChatMessage(
+            id = assistantMsgId,
+            role = ChatRole.ASSISTANT,
+            text = "",
+            isStreaming = true
+        )
+
+        val historySnapshot = _messages.value + userMsg
+        _messages.update { it + userMsg + placeholderMsg }
+        _inputText.value = ""
+        _pendingAttachment.value = null
+        _isChatStreaming.value = true
+        _currentScreen.value = VesperScreen.Chat
+
+        val voice = VoiceRegistry.findById(cfg.selectedVoiceId)
+        val persona = PersonaManager.findById(cfg.selectedPersonaId)
+        val systemInstruction = PersonaManager.buildSystemInstruction(
+            persona = persona,
+            voice = voice,
+            isVoiceMode = false
+        )
+
+        chatJob?.cancel()
+        chatJob = viewModelScope.launch {
+            val buffer = StringBuilder()
+            try {
+                chatEngine.streamReply(
+                    provider = cfg.provider,
+                    apiMode = cfg.apiMode,
+                    customBaseUrl = cfg.customBaseUrl,
+                    apiKey = apiKey,
+                    model = cfg.activeChatModel,
+                    systemInstruction = systemInstruction,
+                    history = historySnapshot,
+                    attachment = attachment
+                ).collect { delta ->
+                    buffer.append(delta)
+                    val currentText = buffer.toString()
+                    _messages.update { list ->
+                        list.map {
+                            if (it.id == assistantMsgId) it.copy(text = currentText, isStreaming = true)
+                            else it
+                        }
+                    }
+                }
+
+                val finalText = buffer.toString().trim().ifEmpty { "No response received." }
+                _messages.update { list ->
+                    list.map {
+                        if (it.id == assistantMsgId) it.copy(text = finalText, isStreaming = false)
+                        else it
+                    }
+                }
+                persistCurrentThread()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Unable to reach AI provider."
+                _messages.update { list ->
+                    list.map {
+                        if (it.id == assistantMsgId) it.copy(
+                            text = msg,
+                            isStreaming = false,
+                            isError = true
+                        ) else it
+                    }
+                }
+            } finally {
+                _isChatStreaming.value = false
+            }
+        }
+    }
+
+    private fun cancelChatStreaming() {
+        chatJob?.cancel()
+        chatJob = null
+        chatEngine.cancelActive()
+        _isChatStreaming.value = false
+    }
+
+    fun startActiveVoiceSession() {
+        cancelChatStreaming()
+        _isMenuOpen.value = false
+        val current = _currentScreen.value
+        if (current != VesperScreen.ActiveVoice) {
+            returnScreenBeforeVoice = if (_messages.value.isNotEmpty()) VesperScreen.Chat else VesperScreen.Home
+        }
+        _currentScreen.value = VesperScreen.ActiveVoice
+
+        val contextSummary = _messages.value
+            .filter { !it.isError && it.text.isNotBlank() }
+            .takeLast(8)
+            .joinToString("\n") {
+                val speaker = if (it.role == ChatRole.USER) "User" else "Assistant"
+                "$speaker: ${it.text.take(300)}"
+            }
+        voiceController.startSession(config = config.value, conversationContext = contextSummary)
+    }
+
+    fun retryActiveVoiceSession() {
+        startActiveVoiceSession()
+    }
+
+    fun endActiveVoiceSession() {
+        val (entries, _) = voiceController.endSession()
+        if (entries.isNotEmpty()) {
+            ensureSessionStarted()
+            val mapped = entries.map {
+                ChatMessage(
+                    role = if (it.role == TranscriptRole.USER) ChatRole.USER else ChatRole.ASSISTANT,
+                    text = it.text
+                )
+            }
+            _messages.update { it + mapped }
+            persistCurrentThread()
+            _currentScreen.value = VesperScreen.Chat
+        } else {
+            _currentScreen.value = if (_messages.value.isNotEmpty()) VesperScreen.Chat else returnScreenBeforeVoice
+        }
+    }
+
+    fun toggleMute() {
+        voiceController.toggleMute()
+    }
+
+    fun setOutputVolume(volume: Float) {
+        voiceController.setOutputVolume(volume)
+    }
+
+    fun setSpeechSpeed(speed: Float) {
+        voiceController.setSpeechSpeed(speed)
+    }
+
+    fun selectVoice(voice: VoiceProfile) {
+        configRepository.setSelectedVoice(voice.id)
+    }
+
+    fun previewVoice(voice: VoiceProfile) {
+        voiceController.previewVoice(voice)
+    }
+
+    fun stopPreview() {
+        voiceController.stopPreview()
     }
 
     fun detectModels(
         apiMode: ApiMode,
         provider: VoiceProvider,
         customBaseUrl: String,
-        draftApiKey: String
+        enteredApiKey: String
     ) {
-        val keyToUse = draftApiKey.trim().ifEmpty { configRepository.getApiKey(provider, apiMode) }
+        val keyToUse = enteredApiKey.trim().ifEmpty {
+            configRepository.getApiKey(provider, apiMode)
+        }
+        if (keyToUse.isBlank()) {
+            _providerStatusIsError.value = true
+            _providerStatusMessage.value = "Enter an API key first to detect models."
+            return
+        }
+        if (apiMode == ApiMode.CUSTOM && customBaseUrl.isBlank()) {
+            _providerStatusIsError.value = true
+            _providerStatusMessage.value = "Enter a Custom Base URL first."
+            return
+        }
+
+        _isDetectingModels.value = true
+        _providerStatusMessage.value = null
+
         viewModelScope.launch {
-            _settingsAction.value = SettingsActionState.DetectingModels
-            when (val result = ModelDetector.detectModels(apiMode, provider, customBaseUrl, keyToUse)) {
+            when (val result = ModelDetector.detectModels(
+                apiMode = apiMode,
+                provider = provider,
+                customBaseUrl = customBaseUrl,
+                apiKey = keyToUse
+            )) {
                 is ModelDetectResult.Success -> {
                     configRepository.saveDetectedModels(provider, result.models)
-                    _settingsAction.value = SettingsActionState.Success(
-                        "${result.models.size} models detected (${result.latencyMs}ms)"
-                    )
+                    _providerStatusIsError.value = false
+                    _providerStatusMessage.value = if (result.models.isEmpty()) {
+                        "Connected, using default model list."
+                    } else {
+                        "Detected ${result.models.size} models."
+                    }
                 }
                 is ModelDetectResult.Failure -> {
-                    _settingsAction.value = SettingsActionState.Error(result.message)
+                    _providerStatusIsError.value = true
+                    _providerStatusMessage.value = result.message
                 }
             }
+            _isDetectingModels.value = false
         }
     }
 
@@ -137,49 +462,82 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         apiMode: ApiMode,
         provider: VoiceProvider,
         customBaseUrl: String,
-        draftApiKey: String,
-        selectedModel: String,
+        enteredApiKey: String,
+        model: String,
         personaId: String
     ) {
-        val keyToUse = draftApiKey.trim().ifEmpty { configRepository.getApiKey(provider, apiMode) }
-        if (keyToUse.isEmpty()) {
-            _settingsAction.value = SettingsActionState.Error("Enter an API key first.")
+        val trimmedUrl = customBaseUrl.trim()
+        if (apiMode == ApiMode.CUSTOM && trimmedUrl.isBlank()) {
+            _providerStatusIsError.value = true
+            _providerStatusMessage.value = "Enter a Custom Base URL."
             return
         }
-        if (apiMode == ApiMode.CUSTOM && !customBaseUrl.trim().startsWith("https://")) {
-            _settingsAction.value = SettingsActionState.Error("Enter a valid https:// Base URL.")
+        val effectiveKey = enteredApiKey.trim().ifEmpty {
+            configRepository.getApiKey(provider, apiMode)
+        }
+        if (effectiveKey.isBlank()) {
+            _providerStatusIsError.value = true
+            _providerStatusMessage.value = "Enter your ${provider.displayName} API key."
             return
         }
 
-        viewModelScope.launch {
-            _settingsAction.value = SettingsActionState.Saving
-            when (val result = ModelDetector.detectModels(apiMode, provider, customBaseUrl, keyToUse)) {
-                is ModelDetectResult.Success -> {
-                    configRepository.saveDetectedModels(provider, result.models)
-                    val resolvedModel = selectedModel.trim().ifEmpty { result.models.firstOrNull() ?: provider.defaultModel }
-                    configRepository.saveConnectionConfig(
-                        apiMode = apiMode,
-                        provider = provider,
-                        customBaseUrl = customBaseUrl,
-                        apiKey = keyToUse,
-                        model = resolvedModel,
-                        personaId = personaId
-                    )
-                    _settingsAction.value = SettingsActionState.Success("Connected & saved (${result.latencyMs}ms)")
-                }
-                is ModelDetectResult.Failure -> {
-                    _settingsAction.value = SettingsActionState.Error(result.message)
-                }
-            }
+        configRepository.saveConnectionConfig(
+            apiMode = apiMode,
+            provider = provider,
+            customBaseUrl = trimmedUrl,
+            apiKey = enteredApiKey.trim(),
+            model = model,
+            personaId = personaId
+        )
+        _providerStatusIsError.value = false
+        _providerStatusMessage.value = "Saved and ready."
+    }
+
+    private fun ensureSessionStarted() {
+        if (_activeSessionId.value == null) {
+            _activeSessionId.value = UUID.randomUUID().toString()
+            activeSessionStartedMs = System.currentTimeMillis()
         }
     }
 
-    fun clearSettingsAction() {
-        _settingsAction.value = SettingsActionState.Idle
+    private fun persistCurrentThread() {
+        val sessionId = _activeSessionId.value ?: return
+        val nonEmpty = _messages.value.filter { !it.isError && (it.text.isNotBlank() || it.attachmentName != null) }
+        if (nonEmpty.isEmpty()) return
+
+        val cfg = config.value
+        val voice = VoiceRegistry.findById(cfg.selectedVoiceId)
+        val persona = PersonaManager.findById(cfg.selectedPersonaId)
+        val firstUser = nonEmpty.firstOrNull { it.role == ChatRole.USER }?.text
+        val startedMs = if (activeSessionStartedMs > 0L) activeSessionStartedMs else System.currentTimeMillis()
+        val durationSec = ((System.currentTimeMillis() - startedMs) / 1000L).coerceAtLeast(1L)
+
+        sessionRepository.saveSession(
+            SessionRecord(
+                id = sessionId,
+                title = SessionRecord.deriveTitle(firstUser, persona.title),
+                timestampMs = startedMs,
+                durationSeconds = durationSec,
+                voiceName = voice.name,
+                personaTitle = persona.title,
+                messages = nonEmpty.map {
+                    SessionMessage(
+                        role = if (it.role == ChatRole.USER) "user" else "assistant",
+                        text = it.text.trim(),
+                        attachmentName = it.attachmentName
+                    )
+                }
+            )
+        )
     }
 
     override fun onCleared() {
-        sessionController.release()
         super.onCleared()
+        cancelChatStreaming()
+        voiceController.release()
+    }
+
+    companion object {
+        private const val MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024
     }
 }

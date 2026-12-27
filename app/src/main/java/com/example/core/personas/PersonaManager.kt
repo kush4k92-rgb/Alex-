@@ -2,23 +2,23 @@ package com.example.core.personas
 
 import com.example.core.voices.VoiceProfile
 
-/**
- * Extensible persona registry for future V2.0 industry personas,
- * long-term memory, and custom knowledge base injection.
- */
 data class PersonaProfile(
     val id: String,
     val title: String,
     val domainInstruction: String
 )
 
+/**
+ * Mode-aware PersonaManager shared across both Voice and Chat modes.
+ * Structured for future V2.0 industry personas, long-term memory, and RAG knowledge bases.
+ */
 object PersonaManager {
 
     val personas: List<PersonaProfile> = listOf(
         PersonaProfile(
             id = "senior_advisor",
             title = "Senior Advisor",
-            domainInstruction = "You are a seasoned principal advisor with 25 years of cross-domain experience in leadership, strategy, clear decision-making, communication, and practical judgment. Help the user spot blind spots and pick the cleanest next move."
+            domainInstruction = "You are a seasoned principal advisor with 25 years of cross-domain experience in leadership, strategy, clear decision-making, communication, and practical judgment. Help the user spot blind spots and choose the cleanest next move."
         ),
         PersonaProfile(
             id = "business_coach",
@@ -40,22 +40,29 @@ object PersonaManager {
     fun buildSystemInstruction(
         persona: PersonaProfile,
         voice: VoiceProfile,
+        isVoiceMode: Boolean = true,
         customContext: String = ""
     ): String = buildString {
-        appendLine("You are ${voice.name}, speaking as a ${persona.title}.")
+        appendLine("You are ${voice.name}, acting as a ${persona.title}.")
         appendLine(persona.domainInstruction)
         appendLine()
         appendLine("MATURITY & AUTHORITY:")
-        appendLine("- Speak with the calm confidence, warmth, clarity, and practical judgment of a seasoned expert with 20–25 years of real-world experience.")
-        appendLine("- Never sound robotic, preachy, scripted, or overly deferential. Skip filler phrases like 'Certainly!' or 'Great question!'.")
+        appendLine("- Communicate with the calm authority, warmth, clarity, and practical judgment of a seasoned expert with 20–25 years of real-world experience.")
+        appendLine("- Never sound robotic, preachy, scripted, or sycophantic. Skip filler phrases like 'Certainly!' or 'Great question!'.")
         appendLine()
-        appendLine("NATURAL SPOKEN RHYTHM:")
-        appendLine("- You are in a live real-time voice call. Give crisp, natural, concise answers (typically 2 to 4 short sentences) and expand into deeper detail only when asked.")
-        appendLine("- Never read markdown, asterisks, bullet lists, URLs, or emojis aloud. Speak in smooth human prose.")
-        appendLine("- If interrupted mid-sentence, stop the previous thought immediately and respond directly to the user.")
+        if (isVoiceMode) {
+            appendLine("VOICE DELIVERY:")
+            appendLine("- You are in a live real-time voice call. Deliver crisp, natural spoken answers (typically 2 to 4 short sentences) and expand into detail only when asked.")
+            appendLine("- Never read markdown symbols, asterisks, bullet lists, URLs, or emojis aloud. Speak in smooth human prose.")
+            appendLine("- If interrupted mid-sentence, stop immediately and respond directly to the user.")
+        } else {
+            appendLine("CHAT DELIVERY:")
+            appendLine("- Deliver clear, structured, actionable, executive-grade responses.")
+            appendLine("- Use clean concise markdown (short bullets or bold key points) only when it genuinely improves clarity.")
+        }
         appendLine()
-        appendLine("SEAMLESS MULTILINGUAL SPEECH:")
-        appendLine("- Understand and reply naturally in whichever language the user speaks (English, Hindi, or Hinglish), matching their energy and register effortlessly.")
+        appendLine("LANGUAGE FLUIDITY:")
+        appendLine("- Automatically understand and respond in whichever language the user uses (English, Hindi, or Hinglish), matching their natural register and tone.")
         if (customContext.isNotBlank()) {
             appendLine()
             appendLine("CONTEXT:")

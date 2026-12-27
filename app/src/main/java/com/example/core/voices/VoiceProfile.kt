@@ -18,6 +18,7 @@ data class VoiceProfile(
     fun providerVoiceId(provider: VoiceProvider): String = when (provider) {
         VoiceProvider.GOOGLE_GEMINI -> geminiVoiceId
         VoiceProvider.OPENAI -> openAiVoiceId
+        VoiceProvider.ANTHROPIC, VoiceProvider.OPENROUTER -> geminiVoiceId
     }
 }
 

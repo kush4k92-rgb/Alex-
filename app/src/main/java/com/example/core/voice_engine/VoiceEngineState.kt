@@ -45,7 +45,9 @@ data class VoiceEngineConfig(
     val model: String,
     val apiKey: String,
     val voice: VoiceProfile,
-    val systemInstruction: String
+    val systemInstruction: String,
+    val outputVolume: Float = 1.0f,
+    val speechSpeed: Float = 1.0f
 )
 
 interface VoiceEngineCallbacks {
@@ -61,5 +63,7 @@ interface VoiceEngine {
     val provider: VoiceProvider
     fun start(config: VoiceEngineConfig, callbacks: VoiceEngineCallbacks)
     fun setMuted(muted: Boolean)
+    fun setOutputVolume(volume: Float)
+    fun setSpeechSpeed(speed: Float)
     fun stop()
 }

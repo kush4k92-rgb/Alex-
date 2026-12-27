@@ -99,6 +99,8 @@ class SecureKeyStore(context: Context) {
 
         const val KEY_GEMINI_API = "gemini_api_key"
         const val KEY_OPENAI_API = "openai_api_key"
+        const val KEY_ANTHROPIC_API = "anthropic_api_key"
+        const val KEY_OPENROUTER_API = "openrouter_api_key"
         const val KEY_CUSTOM_API = "custom_api_key"
     }
 }
