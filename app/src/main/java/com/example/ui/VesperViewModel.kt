@@ -49,6 +49,7 @@ sealed interface VesperScreen {
     data object Home : VesperScreen
     data object Chat : VesperScreen
     data object ActiveVoice : VesperScreen
+    data object Settings : VesperScreen
     data object AiHub : VesperScreen
     data object AiProvider : VesperScreen
     data object VoiceStudio : VesperScreen
@@ -81,7 +82,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     val currentScreen: StateFlow<VesperScreen> = _currentScreen.asStateFlow()
 
     private var returnScreenBeforeVoice: VesperScreen = VesperScreen.Home
-    private var returnScreenBeforeAiHub: VesperScreen = VesperScreen.Home
+    private var returnScreenBeforeSettings: VesperScreen = VesperScreen.Home
 
     private val _isMenuOpen = MutableStateFlow(false)
     val isMenuOpen: StateFlow<Boolean> = _isMenuOpen.asStateFlow()
@@ -193,15 +194,22 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         null
     }
 
-    fun openAiHub() {
+    fun openSettings() {
         _isMenuOpen.value = false
         val current = _currentScreen.value
-        if (current != VesperScreen.AiHub &&
+        if (current != VesperScreen.Settings &&
+            current != VesperScreen.AiHub &&
             current != VesperScreen.AiProvider &&
             current != VesperScreen.VoiceStudio
         ) {
-            returnScreenBeforeAiHub = current
+            returnScreenBeforeSettings = current
         }
+        _providerStatusMessage.value = null
+        _currentScreen.value = VesperScreen.Settings
+    }
+
+    fun openAiHub() {
+        _isMenuOpen.value = false
         _providerStatusMessage.value = null
         _currentScreen.value = VesperScreen.AiHub
     }
@@ -227,7 +235,10 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                 _currentScreen.value = VesperScreen.AiHub
             }
             VesperScreen.AiHub -> {
-                _currentScreen.value = returnScreenBeforeAiHub
+                _currentScreen.value = VesperScreen.Settings
+            }
+            VesperScreen.Settings -> {
+                _currentScreen.value = returnScreenBeforeSettings
             }
             VesperScreen.ActiveVoice -> {
                 endActiveVoiceSession()

@@ -35,6 +35,7 @@ import com.example.ui.screens.AiHubScreen
 import com.example.ui.screens.AiProviderScreen
 import com.example.ui.screens.ChatView
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.VoiceStudioScreen
 import com.example.ui.theme.NavyBackground
 import com.example.ui.theme.VesperTheme
@@ -158,7 +159,7 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onAttachClick = openAttachmentPicker,
                     onRemoveAttachment = viewModel::clearAttachment,
                     onOpenMenu = { viewModel.setMenuOpen(true) },
-                    onOpenAiHub = viewModel::openAiHub,
+                    onOpenAiHub = viewModel::openSettings,
                     onStartVoice = requestVoiceStart,
                     onSendMessage = viewModel::sendMessage
                 )
@@ -172,7 +173,7 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onAttachClick = openAttachmentPicker,
                     onRemoveAttachment = viewModel::clearAttachment,
                     onOpenMenu = { viewModel.setMenuOpen(true) },
-                    onOpenAiHub = viewModel::openAiHub,
+                    onOpenAiHub = viewModel::openSettings,
                     onStartVoice = requestVoiceStart,
                     onSendMessage = viewModel::sendMessage,
                     onRetryMessage = viewModel::retryLastMessage,
@@ -193,6 +194,11 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onVolumeChange = viewModel::setOutputVolume,
                     onSpeedChange = viewModel::setSpeechSpeed,
                     failoverNotice = voiceFailoverNotice
+                )
+
+                VesperScreen.Settings -> SettingsScreen(
+                    onOpenAiHub = viewModel::openAiHub,
+                    onBack = viewModel::navigateBack
                 )
 
                 VesperScreen.AiHub -> AiHubScreen(

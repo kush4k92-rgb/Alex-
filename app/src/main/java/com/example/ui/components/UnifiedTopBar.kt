@@ -85,7 +85,7 @@ fun UnifiedTopBar(
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = Icons.Outlined.Settings,
-                    contentDescription = stringResource(R.string.cd_ai_hub),
+                    contentDescription = stringResource(R.string.cd_open_settings),
                     tint = CrispWhite,
                     modifier = Modifier.size(22.dp)
                 )

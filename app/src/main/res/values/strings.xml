@@ -32,7 +32,9 @@
     <string name="action_cancel">Cancel</string>
     <string name="action_retry">Retry</string>
 
-    <!-- AI Hub & Sub-screens -->
+    <!-- Settings, AI Hub & Sub-screens -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_ai_hub_subtitle">AI Provider &amp; Voice Studio</string>
     <string name="ai_hub_title">AI Hub</string>
     <string name="ai_hub_provider_title">AI Provider</string>
     <string name="ai_hub_provider_subtitle">API Key, Model &amp; Persona</string>
@@ -85,6 +87,7 @@
     <!-- Content Descriptions -->
     <string name="cd_back">Back</string>
     <string name="cd_open_menu">Open menu</string>
+    <string name="cd_open_settings">Open Settings</string>
     <string name="cd_ai_hub">Open AI Hub</string>
     <string name="cd_voice_orb">Live voice orb</string>
     <string name="cd_mute">Toggle mute</string>
