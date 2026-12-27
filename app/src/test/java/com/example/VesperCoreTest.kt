@@ -1,7 +1,11 @@
 package com.example
 
+import com.example.core.config.ApiMode
 import com.example.core.config.AppConfig
 import com.example.core.config.CustomApiProtocol
+import com.example.core.config.ProviderHttpException
+import com.example.core.config.ProviderRouter
+import com.example.core.config.SavedProviderProfile
 import com.example.core.config.VoiceProvider
 import com.example.core.personas.PersonaManager
 import com.example.core.sessions.SessionRecord
@@ -10,8 +14,10 @@ import com.example.core.voices.VoiceGender
 import com.example.core.voices.VoiceRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.SocketTimeoutException
 import java.util.TimeZone
 
 class VesperCoreTest {
@@ -170,5 +176,126 @@ class VesperCoreTest {
         assertTrue(CustomApiProtocol.isRealtimeWebSocketUrl("wss://api.openai.com/v1/realtime", "gpt-4o-realtime"))
         assertTrue(CustomApiProtocol.isRealtimeWebSocketUrl("https://api.openai.com/v1", "gpt-4o-realtime-preview"))
         assertFalse(CustomApiProtocol.isRealtimeWebSocketUrl("https://openrouter.ai/api/v1", "openai/gpt-4o"))
+    }
+
+    @Test
+    fun savedProvidersMultiPinAssignsAndReindexesPrioritiesCleanly() {
+        val p1 = SavedProviderProfile(
+            id = "p1",
+            apiMode = ApiMode.DIRECT,
+            displayName = "Gemini",
+            directProvider = VoiceProvider.GOOGLE_GEMINI,
+            modelId = "gemini-live-1",
+            hasApiKey = true,
+            createdAtMs = 1L
+        )
+        val p2 = SavedProviderProfile(
+            id = "p2",
+            apiMode = ApiMode.CUSTOM,
+            displayName = SavedProviderProfile.inferCustomDisplayName("https://api.deepseek.com/v1"),
+            baseUrl = "https://api.deepseek.com/v1",
+            modelId = "deepseek-chat",
+            hasApiKey = true,
+            createdAtMs = 2L
+        )
+        val p3 = SavedProviderProfile(
+            id = "p3",
+            apiMode = ApiMode.CUSTOM,
+            displayName = SavedProviderProfile.inferCustomDisplayName("https://api.groq.com/openai/v1"),
+            baseUrl = "https://api.groq.com/openai/v1",
+            modelId = "llama-3.3-70b-versatile",
+            hasApiKey = true,
+            createdAtMs = 3L
+        )
+        assertEquals("DeepSeek", p2.displayName)
+        assertEquals("Groq", p3.displayName)
+
+        var list = listOf(p1, p2, p3)
+        list = SavedProviderProfile.togglePin(list, "p1")
+        list = SavedProviderProfile.togglePin(list, "p2")
+        list = SavedProviderProfile.togglePin(list, "p3")
+        assertEquals(1, list.first { it.id == "p1" }.priorityRank)
+        assertEquals(2, list.first { it.id == "p2" }.priorityRank)
+        assertEquals(3, list.first { it.id == "p3" }.priorityRank)
+
+        // Unpinning Priority 1 shifts remaining pinned providers cleanly to Priority 1 & Priority 2
+        list = SavedProviderProfile.togglePin(list, "p1")
+        assertNull(list.first { it.id == "p1" }.priorityRank)
+        assertEquals(1, list.first { it.id == "p2" }.priorityRank)
+        assertEquals(2, list.first { it.id == "p3" }.priorityRank)
+    }
+
+    @Test
+    fun providerRouterOrdersChatVoiceAndAppliesTwoMinuteCooldown() {
+        var nowMs = 1_000_000L
+        val router = ProviderRouter(cooldownDurationMs = 120_000L, clockMs = { nowMs })
+
+        val pinnedCustom1 = SavedProviderProfile(
+            id = "custom1",
+            apiMode = ApiMode.CUSTOM,
+            displayName = "DeepSeek",
+            baseUrl = "https://api.deepseek.com/v1",
+            modelId = "deepseek-chat",
+            isEnabled = true,
+            priorityRank = 1,
+            hasApiKey = true,
+            createdAtMs = 1L
+        )
+        val pinnedLive2 = SavedProviderProfile(
+            id = "gemini2",
+            apiMode = ApiMode.DIRECT,
+            displayName = "Gemini",
+            directProvider = VoiceProvider.GOOGLE_GEMINI,
+            modelId = "gemini-live-1",
+            isEnabled = true,
+            priorityRank = 2,
+            hasApiKey = true,
+            createdAtMs = 2L
+        )
+        val unpinnedGroq = SavedProviderProfile(
+            id = "groq3",
+            apiMode = ApiMode.CUSTOM,
+            displayName = "Groq",
+            baseUrl = "https://api.groq.com/openai/v1",
+            modelId = "llama-3.3-70b-versatile",
+            isEnabled = true,
+            priorityRank = null,
+            hasApiKey = true,
+            createdAtMs = 3L
+        )
+        val disabled = SavedProviderProfile(
+            id = "off",
+            apiMode = ApiMode.DIRECT,
+            displayName = "OpenAI",
+            directProvider = VoiceProvider.OPENAI,
+            modelId = "gpt-realtime",
+            isEnabled = false,
+            priorityRank = 1,
+            hasApiKey = true,
+            createdAtMs = 4L
+        )
+
+        val all = listOf(unpinnedGroq, disabled, pinnedLive2, pinnedCustom1)
+        assertEquals(listOf("custom1", "gemini2", "groq3"), router.buildChatCandidates(all).map { it.id })
+        // Voice mode prioritizes pinned live-voice-capable providers first, then pinned third-party
+        assertEquals(listOf("gemini2", "custom1", "groq3"), router.buildVoiceCandidates(all).map { it.id })
+
+        // Cooldown moves exhausted Priority 1 behind healthy Priority 2
+        router.markExhausted("custom1", "HTTP 429")
+        assertTrue(router.isInCooldown("custom1"))
+        assertEquals(listOf("gemini2", "groq3", "custom1"), router.buildChatCandidates(all).map { it.id })
+        assertEquals("Switched to Priority 2 • Gemini", ProviderRouter.failoverLabel(pinnedLive2))
+
+        // After 2 minutes, cooldown expires automatically
+        nowMs += 120_001L
+        assertFalse(router.isInCooldown("custom1"))
+        assertEquals(listOf("custom1", "gemini2", "groq3"), router.buildChatCandidates(all).map { it.id })
+
+        // Failover error classification
+        assertTrue(ProviderRouter.isFailoverError(ProviderHttpException(429, "rate limit")))
+        assertTrue(ProviderRouter.isFailoverError(ProviderHttpException(402, "insufficient balance")))
+        assertTrue(ProviderRouter.isFailoverError(ProviderHttpException(503, "busy")))
+        assertTrue(ProviderRouter.isFailoverError(ProviderHttpException(401, "invalid key")))
+        assertTrue(ProviderRouter.isFailoverError(SocketTimeoutException("timeout")))
     }
 }

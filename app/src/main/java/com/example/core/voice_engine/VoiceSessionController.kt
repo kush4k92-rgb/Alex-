@@ -5,6 +5,8 @@ import com.example.core.config.ApiMode
 import com.example.core.config.AppConfig
 import com.example.core.config.ConfigRepository
 import com.example.core.config.CustomApiProtocol
+import com.example.core.config.ProviderRouter
+import com.example.core.config.SavedProviderProfile
 import com.example.core.config.VoiceProvider
 import com.example.core.personas.PersonaManager
 import com.example.core.voices.VoicePreviewPlayer
@@ -18,11 +20,12 @@ import kotlinx.coroutines.flow.update
 /**
  * Coordinates live streaming voice sessions and studio voice previews.
  * Guarantees strict mutual exclusion so live calls and preview audio never overlap.
- * Applies real-time output volume and speech speed changes to the active engine.
+ * Applies real-time output volume, speech speed, and multi-pin priority failover across saved providers.
  */
 class VoiceSessionController(
     context: Context,
-    private val configRepository: ConfigRepository
+    private val configRepository: ConfigRepository,
+    private val providerRouter: ProviderRouter = ProviderRouter()
 ) {
     private val appContext = context.applicationContext
     private var activeEngine: VoiceEngine? = null
@@ -46,14 +49,42 @@ class VoiceSessionController(
     private val _bargeInPulse = MutableStateFlow(0L)
     val bargeInPulse: StateFlow<Long> = _bargeInPulse.asStateFlow()
 
+    private val _failoverNotice = MutableStateFlow<String?>(null)
+    val failoverNotice: StateFlow<String?> = _failoverNotice.asStateFlow()
+
+    private var candidateQueue: List<SavedProviderProfile> = emptyList()
+    private var activeCandidateIndex: Int = 0
+    private var sessionContextSummary: String = ""
+    private var sessionConfigSnapshot: AppConfig? = null
+
     var sessionStartedAtMs: Long = 0L
         private set
+
+    fun clearFailoverNotice() {
+        _failoverNotice.value = null
+    }
 
     fun startSession(
         config: AppConfig = configRepository.config.value,
         conversationContext: String = ""
     ): Boolean {
         previewPlayer.stop()
+        _failoverNotice.value = null
+        sessionConfigSnapshot = config
+        sessionContextSummary = conversationContext
+
+        val queued = providerRouter.buildVoiceCandidates(config.savedProviders)
+        if (queued.isNotEmpty()) {
+            candidateQueue = queued
+            activeCandidateIndex = 0
+            sessionStartedAtMs = System.currentTimeMillis()
+            _isMuted.value = false
+            _transcript.value = emptyList()
+            launchCandidate(queued[0], config, isFailover = false)
+            return true
+        }
+
+        // Legacy fallback when no SavedProviderProfiles exist
         val apiKey = configRepository.getApiKey(config.provider, config.apiMode)
         if (config.apiMode == ApiMode.DIRECT) {
             if (!config.provider.supportsLiveVoice) {
@@ -80,86 +111,179 @@ class VoiceSessionController(
             }
         }
 
-        stopEngineOnly()
-
-        val voice = VoiceRegistry.findById(config.selectedVoiceId)
-        val persona = PersonaManager.findById(config.selectedPersonaId)
-        val instruction = PersonaManager.buildSystemInstruction(
-            persona = persona,
-            voice = voice,
-            isVoiceMode = true,
-            customContext = conversationContext
-        )
-
+        candidateQueue = emptyList()
+        activeCandidateIndex = 0
         sessionStartedAtMs = System.currentTimeMillis()
         _isMuted.value = false
         _transcript.value = emptyList()
 
-        val engine: VoiceEngine = if (config.apiMode == ApiMode.CUSTOM) {
-            val isRealtimeWs = CustomApiProtocol.isRealtimeWebSocketUrl(config.customBaseUrl, config.customModelId)
-            val isGeminiLiveProxy = config.effectiveCustomProtocol == CustomApiProtocol.GOOGLE_GEMINI &&
-                config.customBaseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true) &&
-                AppConfig.isVoiceOnlyModel(VoiceProvider.GOOGLE_GEMINI, config.customModelId)
+        val legacyProfile = SavedProviderProfile(
+            id = "legacy",
+            apiMode = config.apiMode,
+            displayName = if (config.apiMode == ApiMode.DIRECT) {
+                SavedProviderProfile.shortDirectName(config.provider)
+            } else {
+                SavedProviderProfile.inferCustomDisplayName(config.customBaseUrl)
+            },
+            directProvider = config.provider,
+            baseUrl = config.customBaseUrl,
+            modelId = config.activeVoiceModel,
+            protocol = config.customProtocol,
+            customHeaders = config.customHeaders,
+            timeoutSeconds = config.customTimeoutSeconds,
+            voiceEndpointOverride = config.customVoiceEndpointOverride,
+            personaId = config.selectedPersonaId,
+            hasApiKey = apiKey.isNotBlank()
+        )
+        launchCandidate(legacyProfile, config, isFailover = false, overrideApiKey = apiKey)
+        return true
+    }
+
+    private fun launchCandidate(
+        profile: SavedProviderProfile,
+        config: AppConfig,
+        isFailover: Boolean,
+        overrideApiKey: String? = null
+    ) {
+        stopEngineOnly(resetCallState = false)
+
+        if (isFailover) {
+            _failoverNotice.value = ProviderRouter.failoverLabel(profile)
+        }
+
+        val apiKey = overrideApiKey ?: configRepository.getSavedProviderApiKey(profile.id).ifBlank {
+            if (profile.apiMode == ApiMode.DIRECT) configRepository.getDirectApiKey(profile.directProvider)
+            else configRepository.getCustomApiKey()
+        }
+
+        val voice = VoiceRegistry.findById(config.selectedVoiceId)
+        val persona = PersonaManager.findById(profile.personaId)
+        val instruction = PersonaManager.buildSystemInstruction(
+            persona = persona,
+            voice = voice,
+            isVoiceMode = true,
+            customContext = sessionContextSummary
+        )
+
+        val engine: VoiceEngine = if (profile.apiMode == ApiMode.CUSTOM) {
+            val isRealtimeWs = CustomApiProtocol.isRealtimeWebSocketUrl(profile.baseUrl, profile.modelId)
+            val isGeminiLiveProxy = profile.effectiveProtocol == CustomApiProtocol.GOOGLE_GEMINI &&
+                profile.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true) &&
+                AppConfig.isVoiceOnlyModel(VoiceProvider.GOOGLE_GEMINI, profile.modelId)
             when {
                 isRealtimeWs -> OpenAiRealtimeEngine(appContext)
                 isGeminiLiveProxy -> GeminiLiveEngine(appContext)
                 else -> ThirdPartyVoiceEngine(appContext)
             }
         } else {
-            when (config.provider) {
+            when (profile.directProvider) {
                 VoiceProvider.GOOGLE_GEMINI -> GeminiLiveEngine(appContext)
                 VoiceProvider.OPENAI -> OpenAiRealtimeEngine(appContext)
-                VoiceProvider.ANTHROPIC, VoiceProvider.OPENROUTER -> return false
+                VoiceProvider.ANTHROPIC, VoiceProvider.OPENROUTER -> {
+                    // Automatically use ThirdPartyVoiceEngine when Anthropic/OpenRouter is in voice chain
+                    ThirdPartyVoiceEngine(appContext)
+                }
             }
         }
+
+        val fallbackOpenAiKey = config.savedProviders
+            .firstOrNull { it.isEnabled && it.apiMode == ApiMode.DIRECT && it.directProvider == VoiceProvider.OPENAI && it.hasApiKey }
+            ?.let { configRepository.getSavedProviderApiKey(it.id) }
+            .orEmpty()
+            .ifBlank { configRepository.getDirectApiKey(VoiceProvider.OPENAI) }
+
+        val fallbackGeminiKey = config.savedProviders
+            .firstOrNull { it.isEnabled && it.apiMode == ApiMode.DIRECT && it.directProvider == VoiceProvider.GOOGLE_GEMINI && it.hasApiKey }
+            ?.let { configRepository.getSavedProviderApiKey(it.id) }
+            .orEmpty()
+            .ifBlank { configRepository.getDirectApiKey(VoiceProvider.GOOGLE_GEMINI) }
+
+        val effectiveBaseUrl = if (profile.apiMode == ApiMode.DIRECT && !profile.directProvider.supportsLiveVoice) {
+            if (profile.directProvider == VoiceProvider.ANTHROPIC) "https://api.anthropic.com"
+            else "https://openrouter.ai/api/v1"
+        } else {
+            profile.baseUrl
+        }
+
         activeEngine = engine
+        val currentIdx = activeCandidateIndex
 
         engine.start(
             config = VoiceEngineConfig(
-                apiMode = config.apiMode,
-                provider = config.provider,
-                customBaseUrl = config.customBaseUrl,
-                model = config.activeVoiceModel,
+                apiMode = if (profile.apiMode == ApiMode.DIRECT && !profile.directProvider.supportsLiveVoice) {
+                    ApiMode.CUSTOM
+                } else {
+                    profile.apiMode
+                },
+                provider = profile.directProvider,
+                customBaseUrl = effectiveBaseUrl,
+                model = if (profile.apiMode == ApiMode.DIRECT && !profile.directProvider.supportsLiveVoice) {
+                    profile.resolveChatModel()
+                } else {
+                    profile.resolveVoiceModel()
+                },
                 apiKey = apiKey,
                 voice = voice,
                 systemInstruction = instruction,
                 outputVolume = config.outputVolume,
                 speechSpeed = config.speechSpeed,
-                customProtocol = config.customProtocol,
-                customHeaders = config.customHeaders,
-                timeoutSeconds = config.customTimeoutSeconds,
-                voiceEndpointOverride = config.customVoiceEndpointOverride,
-                fallbackOpenAiKey = configRepository.getDirectApiKey(VoiceProvider.OPENAI),
-                fallbackGeminiKey = configRepository.getDirectApiKey(VoiceProvider.GOOGLE_GEMINI)
+                customProtocol = if (profile.apiMode == ApiMode.DIRECT && !profile.directProvider.supportsLiveVoice) {
+                    profile.effectiveProtocol
+                } else {
+                    profile.protocol
+                },
+                customHeaders = profile.customHeaders,
+                timeoutSeconds = profile.timeoutSeconds,
+                voiceEndpointOverride = profile.voiceEndpointOverride,
+                fallbackOpenAiKey = fallbackOpenAiKey,
+                fallbackGeminiKey = fallbackGeminiKey
             ),
             callbacks = object : VoiceEngineCallbacks {
                 override fun onStateChanged(state: VoiceCallState) {
+                    if (engine !== activeEngine) return
+                    if (state is VoiceCallState.Listening || state is VoiceCallState.Speaking) {
+                        providerRouter.clearCooldown(profile.id)
+                    }
+                    if (state is VoiceCallState.Error) {
+                        providerRouter.markExhausted(profile.id, state.message)
+                        val nextIdx = currentIdx + 1
+                        val cfg = sessionConfigSnapshot
+                        if (cfg != null && nextIdx < candidateQueue.size) {
+                            activeCandidateIndex = nextIdx
+                            launchCandidate(candidateQueue[nextIdx], cfg, isFailover = true)
+                            return
+                        }
+                    }
                     _callState.value = state
                 }
 
                 override fun onUserTranscript(text: String, append: Boolean, isFinal: Boolean) {
+                    if (engine !== activeEngine) return
                     updateTranscript(TranscriptRole.USER, text, append, isFinal)
                 }
 
                 override fun onAssistantTranscript(text: String, append: Boolean, isFinal: Boolean) {
+                    if (engine !== activeEngine) return
                     updateTranscript(TranscriptRole.ASSISTANT, text, append, isFinal)
                 }
 
                 override fun onInputAmplitude(level: Float) {
+                    if (engine !== activeEngine) return
                     _inputAmplitude.value = level
                 }
 
                 override fun onOutputAmplitude(level: Float) {
+                    if (engine !== activeEngine) return
                     _outputAmplitude.value = level
                 }
 
                 override fun onBargeIn() {
+                    if (engine !== activeEngine) return
                     _bargeInPulse.value = System.currentTimeMillis()
                     finalizePartial(TranscriptRole.ASSISTANT)
                 }
             }
         )
-        return true
     }
 
     /**
@@ -173,13 +297,16 @@ class VoiceSessionController(
             ((System.currentTimeMillis() - sessionStartedAtMs) / 1000L).coerceAtLeast(1L)
         } else 0L
 
-        stopEngineOnly()
+        stopEngineOnly(resetCallState = true)
         sessionStartedAtMs = 0L
+        candidateQueue = emptyList()
+        activeCandidateIndex = 0
+        _failoverNotice.value = null
         _transcript.value = emptyList()
         return currentTranscript to durationSec
     }
 
-    private fun stopEngineOnly() {
+    private fun stopEngineOnly(resetCallState: Boolean = true) {
         val engine = activeEngine
         activeEngine = null
         when (engine) {
@@ -191,7 +318,9 @@ class VoiceSessionController(
         _inputAmplitude.value = 0f
         _outputAmplitude.value = 0f
         _isMuted.value = false
-        _callState.value = VoiceCallState.Idle
+        if (resetCallState) {
+            _callState.value = VoiceCallState.Idle
+        }
     }
 
     fun toggleMute() {

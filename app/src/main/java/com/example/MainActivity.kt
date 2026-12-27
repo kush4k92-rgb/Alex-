@@ -95,6 +95,12 @@ private fun VesperApp(viewModel: VesperViewModel) {
     val isTestingConnection by viewModel.isTestingConnection.collectAsStateWithLifecycle()
     val providerStatusMessage by viewModel.providerStatusMessage.collectAsStateWithLifecycle()
     val providerStatusIsError by viewModel.providerStatusIsError.collectAsStateWithLifecycle()
+    val editingProfile by viewModel.editingProfile.collectAsStateWithLifecycle()
+    val editingApiKey by viewModel.editingApiKey.collectAsStateWithLifecycle()
+    val formResetToken by viewModel.formResetToken.collectAsStateWithLifecycle()
+    val cooldownSeconds by viewModel.cooldownSecondsByProvider.collectAsStateWithLifecycle()
+    val chatFailoverNotice by viewModel.chatFailoverNotice.collectAsStateWithLifecycle()
+    val voiceFailoverNotice by viewModel.voiceFailoverNotice.collectAsStateWithLifecycle()
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -169,7 +175,8 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onOpenAiHub = viewModel::openAiHub,
                     onStartVoice = requestVoiceStart,
                     onSendMessage = viewModel::sendMessage,
-                    onRetryMessage = viewModel::retryLastMessage
+                    onRetryMessage = viewModel::retryLastMessage,
+                    failoverNotice = chatFailoverNotice
                 )
 
                 VesperScreen.ActiveVoice -> ActiveVoiceScreen(
@@ -184,7 +191,8 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     onVoiceOff = viewModel::endActiveVoiceSession,
                     onRetry = requestVoiceStart,
                     onVolumeChange = viewModel::setOutputVolume,
-                    onSpeedChange = viewModel::setSpeechSpeed
+                    onSpeedChange = viewModel::setSpeechSpeed,
+                    failoverNotice = voiceFailoverNotice
                 )
 
                 VesperScreen.AiHub -> AiHubScreen(
@@ -195,15 +203,25 @@ private fun VesperApp(viewModel: VesperViewModel) {
 
                 VesperScreen.AiProvider -> AiProviderScreen(
                     config = config,
+                    editingProfile = editingProfile,
+                    editingApiKey = editingApiKey,
+                    formResetToken = formResetToken,
+                    cooldownSecondsByProvider = cooldownSeconds,
                     isDetectingModels = isDetectingModels,
                     isTestingConnection = isTestingConnection,
                     statusMessage = providerStatusMessage,
                     statusIsError = providerStatusIsError,
                     onDetectModels = viewModel::detectModels,
-                    onSaveDirectConfig = viewModel::saveDirectConfig,
+                    onSaveDirectProvider = viewModel::saveDirectProvider,
                     onDiscoverCustomModels = viewModel::discoverCustomModels,
                     onTestCustomConnection = viewModel::testCustomConnection,
-                    onSaveCustomConfig = viewModel::saveCustomConfig,
+                    onSaveCustomProvider = viewModel::saveCustomProvider,
+                    onStartEditProvider = viewModel::startEditProvider,
+                    onCancelEdit = viewModel::cancelEditProvider,
+                    onToggleProviderEnabled = viewModel::toggleProviderEnabled,
+                    onToggleProviderPin = viewModel::toggleProviderPin,
+                    onDeleteProvider = viewModel::deleteProvider,
+                    onUndoDeleteProvider = viewModel::undoDeleteProvider,
                     onBack = viewModel::navigateBack
                 )
 

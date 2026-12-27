@@ -20,7 +20,10 @@ val CoolGrey = Color(0xFF8A9BB2)
 val MutedGrey = Color(0xFF5D6E85)
 
 val CallRed = Color(0xFFE04F5F)
+val DeleteRed = Color(0xFFEF4444)
 val StatusGreen = Color(0xFF2DD4A0)
+val EnabledGreen = Color(0xFF22C55E)
+val AmberWarning = Color(0xFFF59E0B)
 
 val CyanBlueBrush: Brush = Brush.linearGradient(
     colors = listOf(NeonCyan, ElectricBlue)

@@ -75,7 +75,7 @@ class ConfigRepository(context: Context) {
             ?.takeIf { id -> PersonaManager.personas.any { it.id == id } }
             ?: PersonaManager.defaultPersona.id
 
-        return AppConfig(
+        val baseConfig = AppConfig(
             apiMode = apiMode,
             provider = provider,
             customBaseUrl = prefs.getString(KEY_CUSTOM_BASE_URL, "").orEmpty(),
@@ -97,18 +97,327 @@ class ConfigRepository(context: Context) {
             savedKeyProviders = savedKeyProviders(),
             hasCustomKey = keyStore.hasSecret(SecureKeyStore.KEY_CUSTOM_API)
         )
+
+        val migratedProviders = loadOrMigrateSavedProviders(baseConfig)
+        return baseConfig.copy(savedProviders = SavedProviderProfile.sortForDisplay(migratedProviders))
+    }
+
+    private fun loadOrMigrateSavedProviders(base: AppConfig): List<SavedProviderProfile> {
+        val raw = prefs.getString(KEY_SAVED_PROVIDERS, null)
+        if (raw != null) {
+            return parseSavedProviders(raw)
+        }
+
+        // One-time migration from legacy single-provider settings so existing users keep their setup
+        val migrated = mutableListOf<SavedProviderProfile>()
+        val directKey = keyStore.readSecret(storeKeyFor(base.provider))
+        if (directKey.isNotBlank()) {
+            val model = base.selectedModelsByProvider[base.provider.id]
+                ?.takeIf { it.isNotBlank() }
+                ?: base.provider.defaultModel
+            val profile = SavedProviderProfile(
+                apiMode = ApiMode.DIRECT,
+                displayName = SavedProviderProfile.shortDirectName(base.provider),
+                directProvider = base.provider,
+                modelId = model,
+                personaId = base.selectedPersonaId,
+                isEnabled = true,
+                priorityRank = 1,
+                hasApiKey = true
+            )
+            keyStore.saveSecret(profile.secretKeyAlias, directKey)
+            migrated.add(profile)
+        }
+
+        if (base.customBaseUrl.isNotBlank() && base.customModelId.isNotBlank()) {
+            val customKey = keyStore.readSecret(SecureKeyStore.KEY_CUSTOM_API)
+            val profile = SavedProviderProfile(
+                apiMode = ApiMode.CUSTOM,
+                displayName = SavedProviderProfile.inferCustomDisplayName(base.customBaseUrl),
+                baseUrl = base.customBaseUrl,
+                modelId = base.customModelId,
+                protocol = base.customProtocol,
+                customHeaders = base.customHeaders,
+                timeoutSeconds = base.customTimeoutSeconds,
+                voiceEndpointOverride = base.customVoiceEndpointOverride,
+                personaId = base.selectedPersonaId,
+                isEnabled = true,
+                priorityRank = migrated.size + 1,
+                hasApiKey = customKey.isNotBlank()
+            )
+            if (customKey.isNotBlank()) {
+                keyStore.saveSecret(profile.secretKeyAlias, customKey)
+            }
+            migrated.add(profile)
+        }
+
+        val normalized = SavedProviderProfile.reindexPriorities(migrated)
+        persistSavedProviders(normalized)
+        return normalized
+    }
+
+    private fun parseSavedProviders(raw: String): List<SavedProviderProfile> = try {
+        val arr = JSONArray(raw)
+        val list = buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                val headersArr = obj.optJSONArray("customHeaders")
+                val headers = buildList {
+                    if (headersArr != null) {
+                        for (h in 0 until headersArr.length()) {
+                            val hObj = headersArr.optJSONObject(h) ?: continue
+                            val k = hObj.optString("key").trim()
+                            val v = hObj.optString("value").trim()
+                            if (k.isNotEmpty()) add(CustomHeader(k, v))
+                        }
+                    }
+                }
+                val rank = if (obj.has("priorityRank") && !obj.isNull("priorityRank")) {
+                    obj.optInt("priorityRank").takeIf { it > 0 }
+                } else null
+
+                val directProvider = VoiceProvider.fromId(obj.optString("directProvider"))
+                val apiMode = ApiMode.fromId(obj.optString("apiMode"))
+                val baseUrl = obj.optString("baseUrl").orEmpty()
+                val rawName = obj.optString("displayName").trim()
+                val displayName = rawName.ifBlank {
+                    if (apiMode == ApiMode.DIRECT) SavedProviderProfile.shortDirectName(directProvider)
+                    else SavedProviderProfile.inferCustomDisplayName(baseUrl)
+                }
+
+                add(
+                    SavedProviderProfile(
+                        id = id,
+                        apiMode = apiMode,
+                        displayName = displayName,
+                        directProvider = directProvider,
+                        baseUrl = baseUrl,
+                        modelId = obj.optString("modelId").orEmpty(),
+                        protocol = CustomApiProtocol.fromId(obj.optString("protocol")),
+                        customHeaders = headers,
+                        timeoutSeconds = obj.optInt("timeoutSeconds", AppConfig.DEFAULT_CUSTOM_TIMEOUT_SEC)
+                            .coerceIn(AppConfig.MIN_CUSTOM_TIMEOUT_SEC, AppConfig.MAX_CUSTOM_TIMEOUT_SEC),
+                        voiceEndpointOverride = obj.optString("voiceEndpointOverride").orEmpty(),
+                        personaId = obj.optString("personaId")
+                            .takeIf { p -> PersonaManager.personas.any { it.id == p } }
+                            ?: PersonaManager.defaultPersona.id,
+                        isEnabled = obj.optBoolean("isEnabled", true),
+                        priorityRank = rank,
+                        hasApiKey = keyStore.hasSecret("${SavedProviderProfile.KEY_PREFIX}$id"),
+                        createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis())
+                    )
+                )
+            }
+        }
+        SavedProviderProfile.reindexPriorities(list)
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun persistSavedProviders(list: List<SavedProviderProfile>) {
+        val arr = JSONArray()
+        list.forEach { p ->
+            val headersArr = JSONArray()
+            p.customHeaders.forEach { h ->
+                headersArr.put(JSONObject().put("key", h.key).put("value", h.value))
+            }
+            arr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("apiMode", p.apiMode.id)
+                    put("displayName", p.displayName)
+                    put("directProvider", p.directProvider.id)
+                    put("baseUrl", p.baseUrl)
+                    put("modelId", p.modelId)
+                    put("protocol", p.protocol.id)
+                    put("customHeaders", headersArr)
+                    put("timeoutSeconds", p.timeoutSeconds)
+                    put("voiceEndpointOverride", p.voiceEndpointOverride)
+                    put("personaId", p.personaId)
+                    put("isEnabled", p.isEnabled)
+                    if (p.priorityRank != null && p.priorityRank > 0) {
+                        put("priorityRank", p.priorityRank)
+                    } else {
+                        put("priorityRank", JSONObject.NULL)
+                    }
+                    put("createdAtMs", p.createdAtMs)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_SAVED_PROVIDERS, arr.toString()).apply()
     }
 
     fun getApiKey(provider: VoiceProvider, apiMode: ApiMode = _config.value.apiMode): String {
+        val matched = _config.value.savedProviders.firstOrNull {
+            it.isEnabled && it.apiMode == apiMode && (apiMode == ApiMode.CUSTOM || it.directProvider == provider)
+        }
+        if (matched != null) {
+            val savedKey = keyStore.readSecret(matched.secretKeyAlias)
+            if (savedKey.isNotBlank()) return savedKey
+        }
         if (apiMode == ApiMode.CUSTOM) {
             return keyStore.readSecret(SecureKeyStore.KEY_CUSTOM_API)
         }
         return keyStore.readSecret(storeKeyFor(provider))
     }
 
+    fun getSavedProviderApiKey(providerId: String): String =
+        keyStore.readSecret("${SavedProviderProfile.KEY_PREFIX}$providerId")
+
     fun getCustomApiKey(): String = keyStore.readSecret(SecureKeyStore.KEY_CUSTOM_API)
 
     fun getDirectApiKey(provider: VoiceProvider): String = keyStore.readSecret(storeKeyFor(provider))
+
+    fun upsertSavedProvider(
+        profile: SavedProviderProfile,
+        apiKey: String,
+        clearKeyIfBlank: Boolean
+    ): SavedProviderProfile {
+        val trimmedKey = apiKey.trim()
+        when {
+            trimmedKey.isNotEmpty() -> keyStore.saveSecret(profile.secretKeyAlias, trimmedKey)
+            clearKeyIfBlank -> keyStore.removeSecret(profile.secretKeyAlias)
+        }
+
+        // Also keep legacy single-provider vault updated for backward compatibility (e.g., VoicePreviewPlayer)
+        if (profile.apiMode == ApiMode.DIRECT && trimmedKey.isNotEmpty()) {
+            keyStore.saveSecret(storeKeyFor(profile.directProvider), trimmedKey)
+        } else if (profile.apiMode == ApiMode.CUSTOM && trimmedKey.isNotEmpty()) {
+            keyStore.saveSecret(SecureKeyStore.KEY_CUSTOM_API, trimmedKey)
+        }
+
+        val currentList = _config.value.savedProviders.toMutableList()
+        val existingIdx = currentList.indexOfFirst { it.id == profile.id }
+        val updatedProfile = profile.copy(
+            displayName = profile.displayName.trim().ifBlank {
+                if (profile.apiMode == ApiMode.DIRECT) SavedProviderProfile.shortDirectName(profile.directProvider)
+                else SavedProviderProfile.inferCustomDisplayName(profile.baseUrl)
+            },
+            baseUrl = if (profile.apiMode == ApiMode.CUSTOM) CustomApiProtocol.normalizeBaseUrl(profile.baseUrl) else "",
+            modelId = profile.modelId.trim(),
+            voiceEndpointOverride = CustomApiProtocol.normalizeBaseUrl(profile.voiceEndpointOverride),
+            customHeaders = profile.customHeaders
+                .map { CustomHeader(it.key.trim(), it.value.trim()) }
+                .filter { it.key.isNotEmpty() },
+            timeoutSeconds = profile.timeoutSeconds.coerceIn(
+                AppConfig.MIN_CUSTOM_TIMEOUT_SEC,
+                AppConfig.MAX_CUSTOM_TIMEOUT_SEC
+            ),
+            personaId = PersonaManager.findById(profile.personaId).id,
+            hasApiKey = keyStore.hasSecret(profile.secretKeyAlias)
+        )
+
+        val finalProfile = if (existingIdx >= 0) {
+            val existing = currentList[existingIdx]
+            val preserved = updatedProfile.copy(
+                isEnabled = existing.isEnabled,
+                priorityRank = existing.priorityRank,
+                createdAtMs = existing.createdAtMs
+            )
+            currentList[existingIdx] = preserved
+            preserved
+        } else {
+            // Auto-pin the very first saved provider as Priority 1 for instant readiness
+            val withInitialPin = if (currentList.none { it.isPinned }) {
+                updatedProfile.copy(priorityRank = 1)
+            } else {
+                updatedProfile
+            }
+            currentList.add(withInitialPin)
+            withInitialPin
+        }
+
+        val normalized = SavedProviderProfile.sortForDisplay(
+            SavedProviderProfile.reindexPriorities(currentList)
+        )
+        persistSavedProviders(normalized)
+        syncPrimaryFromList(normalized)
+        return finalProfile
+    }
+
+    fun toggleSavedProviderEnabled(providerId: String) {
+        val updated = _config.value.savedProviders.map {
+            if (it.id == providerId) it.copy(isEnabled = !it.isEnabled) else it
+        }
+        val sorted = SavedProviderProfile.sortForDisplay(updated)
+        persistSavedProviders(sorted)
+        syncPrimaryFromList(sorted)
+    }
+
+    fun toggleSavedProviderPin(providerId: String) {
+        val updated = SavedProviderProfile.sortForDisplay(
+            SavedProviderProfile.togglePin(_config.value.savedProviders, providerId)
+        )
+        persistSavedProviders(updated)
+        syncPrimaryFromList(updated)
+    }
+
+    /**
+     * Deletes a saved provider and returns the deleted (profile, decryptedApiKey) pair for Undo.
+     */
+    fun deleteSavedProvider(providerId: String): Pair<SavedProviderProfile, String>? {
+        val target = _config.value.savedProviders.firstOrNull { it.id == providerId } ?: return null
+        val savedKey = keyStore.readSecret(target.secretKeyAlias)
+        keyStore.removeSecret(target.secretKeyAlias)
+        val remaining = SavedProviderProfile.sortForDisplay(
+            SavedProviderProfile.reindexPriorities(
+                _config.value.savedProviders.filterNot { it.id == providerId }
+            )
+        )
+        persistSavedProviders(remaining)
+        syncPrimaryFromList(remaining)
+        return target to savedKey
+    }
+
+    fun restoreSavedProvider(profile: SavedProviderProfile, apiKey: String) {
+        if (apiKey.isNotBlank()) {
+            keyStore.saveSecret(profile.secretKeyAlias, apiKey)
+        }
+        val updated = (_config.value.savedProviders.filterNot { it.id == profile.id } + profile.copy(
+            hasApiKey = keyStore.hasSecret(profile.secretKeyAlias)
+        ))
+        val sorted = SavedProviderProfile.sortForDisplay(SavedProviderProfile.reindexPriorities(updated))
+        persistSavedProviders(sorted)
+        syncPrimaryFromList(sorted)
+    }
+
+    private fun syncPrimaryFromList(providers: List<SavedProviderProfile>) {
+        val primary = providers.firstOrNull { it.isEnabled && it.isPinned }
+            ?: providers.firstOrNull { it.isEnabled }
+        _config.update { current ->
+            if (primary == null) {
+                current.copy(
+                    savedProviders = providers,
+                    savedKeyProviders = savedKeyProviders(),
+                    hasCustomKey = keyStore.hasSecret(SecureKeyStore.KEY_CUSTOM_API)
+                )
+            } else if (primary.apiMode == ApiMode.DIRECT) {
+                current.copy(
+                    apiMode = ApiMode.DIRECT,
+                    provider = primary.directProvider,
+                    selectedPersonaId = primary.personaId,
+                    savedProviders = providers,
+                    savedKeyProviders = savedKeyProviders(),
+                    hasCustomKey = keyStore.hasSecret(SecureKeyStore.KEY_CUSTOM_API)
+                )
+            } else {
+                current.copy(
+                    apiMode = ApiMode.CUSTOM,
+                    customBaseUrl = primary.baseUrl,
+                    customModelId = primary.modelId,
+                    customProtocol = primary.protocol,
+                    customHeaders = primary.customHeaders,
+                    customTimeoutSeconds = primary.timeoutSeconds,
+                    customVoiceEndpointOverride = primary.voiceEndpointOverride,
+                    selectedPersonaId = primary.personaId,
+                    savedProviders = providers,
+                    savedKeyProviders = savedKeyProviders(),
+                    hasCustomKey = keyStore.hasSecret(SecureKeyStore.KEY_CUSTOM_API)
+                )
+            }
+        }
+    }
 
     fun saveDirectConfig(
         provider: VoiceProvider,
@@ -234,6 +543,7 @@ class ConfigRepository(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "vesper_config_v2"
+        private const val KEY_SAVED_PROVIDERS = "saved_providers_v1"
         private const val KEY_API_MODE = "api_mode"
         private const val KEY_PROVIDER = "provider"
         private const val KEY_CUSTOM_BASE_URL = "custom_base_url"

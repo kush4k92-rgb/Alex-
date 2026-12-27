@@ -79,6 +79,7 @@ fun ActiveVoiceScreen(
     onRetry: () -> Unit,
     onVolumeChange: (Float) -> Unit,
     onSpeedChange: (Float) -> Unit,
+    failoverNotice: String? = null,
     modifier: Modifier = Modifier
 ) {
     var showAudioSheet by remember { mutableStateOf(false) }
@@ -187,6 +188,26 @@ fun ActiveVoiceScreen(
                         textAlign = TextAlign.Center,
                         modifier = Modifier.testTag("active_voice_status")
                     )
+                }
+
+                AnimatedVisibility(visible = !failoverNotice.isNullOrBlank() && callState !is VoiceCallState.Error) {
+                    failoverNotice?.let { notice ->
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = SlateSurface,
+                            border = BorderStroke(1.dp, CyanGlowBorder.copy(alpha = 0.7f)),
+                            modifier = Modifier
+                                .padding(top = 12.dp)
+                                .testTag("voice_failover_notice")
+                        ) {
+                            Text(
+                                text = notice,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCyan,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
                 }
 
                 AnimatedVisibility(visible = callState is VoiceCallState.Error) {

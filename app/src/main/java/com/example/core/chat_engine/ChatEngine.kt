@@ -4,7 +4,12 @@ import com.example.core.config.ApiMode
 import com.example.core.config.AppConfig
 import com.example.core.config.CustomApiProtocol
 import com.example.core.config.CustomHeader
+import com.example.core.config.ProviderChainExhaustedException
+import com.example.core.config.ProviderHttpException
+import com.example.core.config.ProviderRouter
+import com.example.core.config.SavedProviderProfile
 import com.example.core.config.VoiceProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -66,11 +71,12 @@ class ChatEngine {
         fallbackModels: List<String> = emptyList(),
         systemInstruction: String,
         history: List<ChatMessage>,
-        attachment: ChatAttachment?
+        attachment: ChatAttachment?,
+        allowInternalRetry: Boolean = true
     ): Flow<String> = flow {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
-            throw IllegalStateException("Add your ${provider.displayName} API key in AI Provider first.")
+            throw ProviderHttpException(401, "Add your ${provider.displayName} API key in AI Provider first.")
         }
 
         val primaryModel = if (AppConfig.isVoiceOnlyModel(provider, model) || model.isBlank()) {
@@ -112,7 +118,7 @@ class ChatEngine {
         var emittedAnything = false
 
         outer@ for ((idx, candidateModel) in candidates.withIndex()) {
-            val maxAttemptsForModel = if (idx == 0) 2 else 1
+            val maxAttemptsForModel = if (idx == 0 && allowInternalRetry) 2 else 1
             for (attempt in 1..maxAttemptsForModel) {
                 val request = buildProtocolRequest(
                     protocol = protocol,
@@ -137,14 +143,15 @@ class ChatEngine {
                             val parsed = parseErrorMessage(errorBody)
                             val retryable = code == 429 || code == 503 || code == 500 || code == 502 || code == 504
                             val msg = when (code) {
-                                401, 403 -> "Your ${provider.displayName} API key was rejected. Update it in AI Provider."
-                                404 -> "Model '$candidateModel' was not found. Pick another model in AI Provider."
+                                401, 403 -> "Your ${provider.displayName} API key was rejected (HTTP $code)."
+                                402 -> parsed ?: "Quota or balance exhausted (HTTP 402)."
+                                404 -> "Model '$candidateModel' was not found (HTTP 404)."
                                 429 -> parsed ?: "High demand or rate limit reached (HTTP 429). Please retry."
                                 503 -> parsed ?: "Service temporarily busy (HTTP 503). Please retry."
                                 else -> parsed ?: "Request failed (HTTP $code)."
                             }
-                            lastError = IllegalStateException(msg)
-                            if (retryable && !emittedAnything) {
+                            lastError = ProviderHttpException(code, msg)
+                            if (allowInternalRetry && retryable && !emittedAnything) {
                                 if (attempt < maxAttemptsForModel) {
                                     delay(750)
                                     continue
@@ -201,7 +208,8 @@ class ChatEngine {
         timeoutSeconds: Int,
         systemInstruction: String,
         history: List<ChatMessage>,
-        attachment: ChatAttachment? = null
+        attachment: ChatAttachment? = null,
+        allowInternalRetry: Boolean = true
     ): Flow<String> = flow {
         val cleanBase = CustomApiProtocol.normalizeBaseUrl(baseUrl)
         if (cleanBase.isEmpty()) {
@@ -231,7 +239,8 @@ class ChatEngine {
 
         var lastError: Exception? = null
         var emittedAnything = false
-        for (attempt in 1..2) {
+        val maxAttempts = if (allowInternalRetry) 2 else 1
+        for (attempt in 1..maxAttempts) {
             cancelActive()
             val call = client.newCall(request)
             activeCall.set(call)
@@ -243,13 +252,14 @@ class ChatEngine {
                         val parsed = parseErrorMessage(errorBody)
                         val msg = when (code) {
                             401, 403 -> parsed ?: "Authentication rejected (HTTP $code). Check your API Key."
+                            402 -> parsed ?: "Quota or balance exhausted (HTTP 402)."
                             404 -> parsed ?: "Endpoint or model '$cleanModel' not found (HTTP 404)."
                             429 -> parsed ?: "Rate limit reached (HTTP 429). Please retry."
                             503 -> parsed ?: "Provider temporarily busy (HTTP 503). Please retry."
                             else -> parsed ?: "Request failed (HTTP $code)."
                         }
-                        lastError = IllegalStateException(msg)
-                        if ((code == 429 || code == 503) && attempt == 1 && !emittedAnything) {
+                        lastError = ProviderHttpException(code, msg)
+                        if (allowInternalRetry && (code == 429 || code == 503) && attempt == 1 && !emittedAnything) {
                             delay(700)
                             continue
                         }
@@ -268,7 +278,7 @@ class ChatEngine {
                 }
             } catch (e: SocketTimeoutException) {
                 lastError = IllegalStateException("Request timed out after ${clampedTimeout}s. Tap Retry to try again.")
-                if (!emittedAnything && attempt == 1) {
+                if (allowInternalRetry && !emittedAnything && attempt == 1) {
                     delay(400)
                     continue
                 }
@@ -281,6 +291,101 @@ class ChatEngine {
             }
         }
         throw (lastError ?: IllegalStateException("Unable to reach Custom API endpoint."))
+    }.flowOn(Dispatchers.IO)
+
+    /**
+     * Seamless multi-provider priority failover streaming flow.
+     * Tries candidates strictly in order (Priority 1 -> Priority 2 -> Priority 3 -> unpinned fallbacks).
+     * Marks exhausted/failing providers on a 2-minute cooldown inside [router] and immediately
+     * continues the exact same conversation request on the next priority provider.
+     */
+    fun streamWithFailover(
+        router: ProviderRouter,
+        candidates: List<SavedProviderProfile>,
+        resolveApiKey: (SavedProviderProfile) -> String,
+        systemInstruction: String,
+        history: List<ChatMessage>,
+        attachment: ChatAttachment? = null,
+        onProviderSwitched: (profile: SavedProviderProfile, isFailover: Boolean) -> Unit = { _, _ -> }
+    ): Flow<String> = flow {
+        if (candidates.isEmpty()) {
+            throw ProviderChainExhaustedException("Add and enable at least one provider in AI Provider to start chatting.")
+        }
+
+        var lastError: Throwable? = null
+        val hasMultiple = candidates.size > 1
+        var attemptedAny = false
+
+        for ((index, profile) in candidates.withIndex()) {
+            val apiKey = resolveApiKey(profile)
+            val isFailover = index > 0 && attemptedAny
+            if (isFailover) {
+                onProviderSwitched(profile, true)
+            }
+            attemptedAny = true
+            var emittedFromThisProvider = false
+
+            try {
+                val flowForProfile = if (profile.apiMode == ApiMode.CUSTOM) {
+                    streamCustomReply(
+                        baseUrl = profile.baseUrl,
+                        apiKey = apiKey,
+                        modelId = profile.modelId,
+                        protocol = profile.protocol,
+                        customHeaders = profile.customHeaders,
+                        timeoutSeconds = profile.timeoutSeconds,
+                        systemInstruction = systemInstruction,
+                        history = history,
+                        attachment = attachment,
+                        allowInternalRetry = !hasMultiple
+                    )
+                } else {
+                    streamReply(
+                        provider = profile.directProvider,
+                        apiMode = ApiMode.DIRECT,
+                        customBaseUrl = "",
+                        apiKey = apiKey,
+                        model = profile.resolveChatModel(),
+                        fallbackModels = emptyList(),
+                        systemInstruction = systemInstruction,
+                        history = history,
+                        attachment = attachment,
+                        allowInternalRetry = !hasMultiple
+                    )
+                }
+
+                flowForProfile.collect { delta ->
+                    emittedFromThisProvider = true
+                    emit(delta)
+                }
+                router.clearCooldown(profile.id)
+                return@flow
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                lastError = e
+                val shouldFailover = !emittedFromThisProvider &&
+                    hasMultiple &&
+                    index < candidates.lastIndex &&
+                    ProviderRouter.isFailoverError(e)
+
+                if (ProviderRouter.isFailoverError(e)) {
+                    router.markExhausted(profile.id, e.message.orEmpty())
+                }
+
+                if (shouldFailover) {
+                    continue
+                } else {
+                    throw e
+                }
+            }
+        }
+
+        throw ProviderChainExhaustedException(
+            message = lastError?.message?.takeIf { it.isNotBlank() }
+                ?: "All enabled providers are temporarily unavailable.",
+            lastCause = lastError
+        )
     }.flowOn(Dispatchers.IO)
 
     private suspend fun readResponseBody(

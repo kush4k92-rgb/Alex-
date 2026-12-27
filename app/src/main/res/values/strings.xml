@@ -65,7 +65,17 @@
     <string name="custom_add_header">Add Header</string>
     <string name="custom_test_button">Test</string>
     <string name="custom_save_button">Save</string>
+    <string name="custom_update_button">Update</string>
     <string name="custom_no_models_hint">Tap the cyan refresh icon above to discover models, or type a Model ID manually.</string>
+
+    <!-- Saved Providers & Failover -->
+    <string name="saved_providers_title">Saved Providers</string>
+    <string name="saved_providers_empty">No saved providers yet. Add a Direct API or Custom API above.</string>
+    <string name="editing_provider_label">Editing: %1$s</string>
+    <string name="action_update_provider">Update Provider</string>
+    <string name="action_undo">Undo</string>
+    <string name="provider_deleted_msg">Removed %1$s</string>
+    <string name="priority_badge">Priority %1$d</string>
 
     <!-- Voice Studio -->
     <string name="studio_title">Voice Studio</string>
@@ -92,5 +102,9 @@
     <string name="cd_detect_models">Detect available models</string>
     <string name="cd_open_model_list">Open discovered models list</string>
     <string name="cd_remove_header">Remove header</string>
+    <string name="cd_pin_provider">Pin provider to failover chain</string>
+    <string name="cd_edit_provider">Edit saved provider</string>
+    <string name="cd_delete_provider">Delete saved provider</string>
+    <string name="cd_toggle_provider">Enable or disable provider</string>
     <string name="cd_close">Close</string>
 </resources>

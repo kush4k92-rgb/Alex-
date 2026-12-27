@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,7 +59,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
@@ -76,6 +74,7 @@ import com.example.R
 import com.example.core.config.AppConfig
 import com.example.core.config.CustomApiProtocol
 import com.example.core.config.CustomHeader
+import com.example.core.config.SavedProviderProfile
 import com.example.ui.theme.CallRed
 import com.example.ui.theme.CoolGrey
 import com.example.ui.theme.CrispWhite
@@ -90,21 +89,25 @@ import com.example.ui.theme.StatusGreen
 import kotlin.math.roundToInt
 
 /**
- * Minimalist dark-navy + neon-cyan Custom API / Third-Party "Add Provider" form.
- * Supports optional empty API Key (local Ollama/LM Studio/vLLM), manual or discovered Model ID,
- * API Protocol auto-detection, collapsible Advanced API Configuration, and live Test / Save buttons.
+ * Slim, compact Custom API / Third-Party provider form.
+ * Starts blank for adding new providers, auto-clears immediately after saving/updating,
+ * and restores ALL original saved fields when editing an existing Custom API card.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CustomApiProviderForm(
-    config: AppConfig,
+    discoveredModels: List<String>,
+    editingProfile: SavedProviderProfile?,
+    editingApiKey: String,
+    resetToken: Int,
     isDiscoveringModels: Boolean,
     isTestingConnection: Boolean,
     statusMessage: String?,
     statusIsError: Boolean,
     onDiscoverModels: (baseUrl: String, apiKey: String, protocol: CustomApiProtocol, headers: List<CustomHeader>, timeoutSec: Int) -> Unit,
     onTestConnection: (baseUrl: String, apiKey: String, protocol: CustomApiProtocol, modelId: String, headers: List<CustomHeader>, timeoutSec: Int) -> Unit,
-    onSaveCustomConfig: (
+    onSaveCustomProvider: (
+        editingId: String?,
         baseUrl: String,
         apiKey: String,
         clearKeyIfBlank: Boolean,
@@ -120,92 +123,112 @@ fun CustomApiProviderForm(
 
     var apiKey by remember { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
-    var userClearedSavedKey by remember { mutableStateOf(false) }
-    var baseUrl by remember(config.customBaseUrl) { mutableStateOf(config.customBaseUrl) }
-    var modelId by remember(config.customModelId) { mutableStateOf(config.customModelId) }
-    var protocol by remember(config.customProtocol) { mutableStateOf(config.customProtocol) }
+    var baseUrl by remember { mutableStateOf("") }
+    var modelId by remember { mutableStateOf("") }
+    var protocol by remember { mutableStateOf(CustomApiProtocol.AUTO_DETECT) }
     var advancedExpanded by remember { mutableStateOf(false) }
-    var timeoutSeconds by remember(config.customTimeoutSeconds) {
-        mutableIntStateOf(
-            config.customTimeoutSeconds.coerceIn(
-                AppConfig.MIN_CUSTOM_TIMEOUT_SEC,
-                AppConfig.MAX_CUSTOM_TIMEOUT_SEC
-            )
-        )
-    }
-    var voiceEndpointOverride by remember(config.customVoiceEndpointOverride) {
-        mutableStateOf(config.customVoiceEndpointOverride)
-    }
-    val headers = remember(config.customHeaders) {
-        mutableStateListOf<CustomHeader>().apply { addAll(config.customHeaders) }
-    }
+    var timeoutSeconds by remember { mutableIntStateOf(AppConfig.DEFAULT_CUSTOM_TIMEOUT_SEC) }
+    var voiceEndpointOverride by remember { mutableStateOf("") }
+    val headers = remember { mutableStateListOf<CustomHeader>() }
 
     var modelSheetOpen by remember { mutableStateOf(false) }
     var protocolSheetOpen by remember { mutableStateOf(false) }
 
-    val discoveredModels = config.customDetectedModels
+    // Populate ALL original saved fields on Edit; clear form cleanly on Cancel or after Save/Update
+    LaunchedEffect(editingProfile?.id, editingApiKey, resetToken) {
+        if (editingProfile != null) {
+            apiKey = editingApiKey
+            showKey = false
+            baseUrl = editingProfile.baseUrl
+            modelId = editingProfile.modelId
+            protocol = editingProfile.protocol
+            timeoutSeconds = editingProfile.timeoutSeconds.coerceIn(
+                AppConfig.MIN_CUSTOM_TIMEOUT_SEC,
+                AppConfig.MAX_CUSTOM_TIMEOUT_SEC
+            )
+            voiceEndpointOverride = editingProfile.voiceEndpointOverride
+            headers.clear()
+            headers.addAll(editingProfile.customHeaders)
+            advancedExpanded = editingProfile.customHeaders.isNotEmpty() ||
+                editingProfile.voiceEndpointOverride.isNotBlank() ||
+                editingProfile.timeoutSeconds != AppConfig.DEFAULT_CUSTOM_TIMEOUT_SEC
+        } else {
+            apiKey = ""
+            showKey = false
+            baseUrl = ""
+            modelId = ""
+            protocol = CustomApiProtocol.AUTO_DETECT
+            timeoutSeconds = AppConfig.DEFAULT_CUSTOM_TIMEOUT_SEC
+            voiceEndpointOverride = ""
+            headers.clear()
+            advancedExpanded = false
+        }
+    }
+
     LaunchedEffect(discoveredModels) {
-        if (discoveredModels.isNotEmpty() && modelId.isBlank()) {
+        if (editingProfile == null && discoveredModels.isNotEmpty() && modelId.isBlank()) {
             modelId = discoveredModels.first()
         }
     }
 
-    val hasSavedCustomKey = config.hasCustomKey && !userClearedSavedKey
+    val isEditing = editingProfile != null
     val canTest = baseUrl.isNotBlank() && !isTestingConnection
     val canSave = baseUrl.isNotBlank() && modelId.isNotBlank()
 
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         // 1. API Key (Optional)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Text(
                     text = stringResource(R.string.settings_api_key),
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    ),
                     color = CrispWhite
                 )
                 Text(
                     text = stringResource(R.string.custom_optional),
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                     color = CoolGrey
                 )
             }
 
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(12.dp),
                 color = SlateSurface,
                 border = BorderStroke(1.dp, SlateBorder),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(58.dp)
+                    .height(46.dp)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(start = 16.dp, end = 4.dp),
+                        .padding(start = 12.dp, end = 0.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.VpnKey,
                         contentDescription = null,
                         tint = CoolGrey,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(18.dp)
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
                     Box(
                         modifier = Modifier.weight(1f),
                         contentAlignment = Alignment.CenterStart
                     ) {
                         if (apiKey.isEmpty()) {
                             Text(
-                                text = if (hasSavedCustomKey) "••••••••••••••••"
-                                    else stringResource(R.string.custom_api_key_placeholder),
-                                style = MaterialTheme.typography.bodyLarge,
+                                text = stringResource(R.string.custom_api_key_placeholder),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
                                 color = MutedGrey,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -213,11 +236,7 @@ fun CustomApiProviderForm(
                         }
                         BasicTextField(
                             value = apiKey,
-                            onValueChange = {
-                                val cleaned = it.replace("\n", "").replace("\r", "")
-                                apiKey = cleaned
-                                if (cleaned.isNotEmpty()) userClearedSavedKey = false
-                            },
+                            onValueChange = { apiKey = it.replace("\n", "").replace("\r", "") },
                             singleLine = true,
                             maxLines = 1,
                             keyboardOptions = KeyboardOptions(
@@ -229,7 +248,10 @@ fun CustomApiProviderForm(
                             } else {
                                 PasswordVisualTransformation()
                             },
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = CrispWhite),
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                color = CrispWhite,
+                                fontSize = 13.sp
+                            ),
                             cursorBrush = SolidColor(NeonCyan),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -239,16 +261,14 @@ fun CustomApiProviderForm(
 
                     IconButton(
                         onClick = { showKey = !showKey },
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("custom_toggle_key_visibility")
+                        modifier = Modifier.testTag("custom_toggle_key_visibility")
                     ) {
                         Icon(
                             imageVector = if (showKey) Icons.Outlined.VisibilityOff
-                                else Icons.Outlined.Visibility,
+                            else Icons.Outlined.Visibility,
                             contentDescription = stringResource(R.string.cd_show_key),
-                            tint = CrispWhite,
-                            modifier = Modifier.size(20.dp)
+                            tint = CoolGrey,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
 
@@ -256,20 +276,15 @@ fun CustomApiProviderForm(
                         onClick = {
                             val pasted = clipboard.getText()?.text?.trim()
                                 ?.replace("\n", "")?.replace("\r", "").orEmpty()
-                            if (pasted.isNotEmpty()) {
-                                apiKey = pasted
-                                userClearedSavedKey = false
-                            }
+                            if (pasted.isNotEmpty()) apiKey = pasted
                         },
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("custom_paste_key_button")
+                        modifier = Modifier.testTag("custom_paste_key_button")
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.ContentPaste,
                             contentDescription = stringResource(R.string.cd_paste_key),
-                            tint = CrispWhite,
-                            modifier = Modifier.size(20.dp)
+                            tint = CoolGrey,
+                            modifier = Modifier.size(17.dp)
                         )
                     }
                 }
@@ -277,33 +292,36 @@ fun CustomApiProviderForm(
         }
 
         // 2. Base URL
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
                 text = stringResource(R.string.settings_base_url),
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                ),
                 color = CrispWhite
             )
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(12.dp),
                 color = SlateSurface,
                 border = BorderStroke(1.dp, SlateBorder),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(58.dp)
+                    .height(46.dp)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Link,
                         contentDescription = null,
                         tint = CoolGrey,
-                        modifier = Modifier.size(21.dp)
+                        modifier = Modifier.size(18.dp)
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
                     Box(
                         modifier = Modifier.weight(1f),
                         contentAlignment = Alignment.CenterStart
@@ -311,7 +329,7 @@ fun CustomApiProviderForm(
                         if (baseUrl.isEmpty()) {
                             Text(
                                 text = stringResource(R.string.custom_base_url_placeholder),
-                                style = MaterialTheme.typography.bodyLarge,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
                                 color = MutedGrey,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -326,7 +344,10 @@ fun CustomApiProviderForm(
                                 keyboardType = KeyboardType.Uri,
                                 autoCorrectEnabled = false
                             ),
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = CrispWhite),
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                color = CrispWhite,
+                                fontSize = 13.sp
+                            ),
                             cursorBrush = SolidColor(NeonCyan),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -337,8 +358,8 @@ fun CustomApiProviderForm(
             }
         }
 
-        // 3. Model ID (dropdown chevron + cyan refresh right, editable input field below)
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // 3. Model ID (dropdown + cyan refresh right, slim 46.dp editable input below)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -346,21 +367,22 @@ fun CustomApiProviderForm(
             ) {
                 Text(
                     text = stringResource(R.string.custom_model_id),
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    ),
                     color = CrispWhite
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = { modelSheetOpen = true },
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("custom_model_picker_button")
+                        modifier = Modifier.testTag("custom_model_picker_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.KeyboardArrowDown,
                             contentDescription = stringResource(R.string.cd_open_model_list),
                             tint = CoolGrey,
-                            modifier = Modifier.size(22.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                     IconButton(
@@ -374,13 +396,11 @@ fun CustomApiProviderForm(
                             )
                         },
                         enabled = !isDiscoveringModels,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("custom_discover_models_button")
+                        modifier = Modifier.testTag("custom_discover_models_button")
                     ) {
                         if (isDiscoveringModels) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(16.dp),
                                 strokeWidth = 2.dp,
                                 color = NeonCyan
                             )
@@ -389,7 +409,7 @@ fun CustomApiProviderForm(
                                 imageVector = Icons.Rounded.Refresh,
                                 contentDescription = stringResource(R.string.cd_detect_models),
                                 tint = NeonCyan,
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -397,23 +417,23 @@ fun CustomApiProviderForm(
             }
 
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(12.dp),
                 color = SlateSurface,
                 border = BorderStroke(1.dp, SlateBorder),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(58.dp)
+                    .height(46.dp)
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = 12.dp),
                     contentAlignment = Alignment.CenterStart
                 ) {
                     if (modelId.isEmpty()) {
                         Text(
                             text = stringResource(R.string.custom_model_id_placeholder),
-                            style = MaterialTheme.typography.bodyLarge,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
                             color = MutedGrey,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -425,7 +445,10 @@ fun CustomApiProviderForm(
                         singleLine = true,
                         maxLines = 1,
                         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = CrispWhite),
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = CrispWhite,
+                            fontSize = 13.sp
+                        ),
                         cursorBrush = SolidColor(NeonCyan),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -436,38 +459,44 @@ fun CustomApiProviderForm(
         }
 
         // 4. API Protocol selector
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
                 text = stringResource(R.string.custom_api_protocol),
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                ),
                 color = CrispWhite
             )
             Surface(
                 onClick = { protocolSheetOpen = true },
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(12.dp),
                 color = SlateSurface,
                 border = BorderStroke(1.dp, SlateBorder),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(58.dp)
+                    .height(46.dp)
                     .testTag("custom_protocol_selector")
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Layers,
                         contentDescription = null,
                         tint = CoolGrey,
-                        modifier = Modifier.size(21.dp)
+                        modifier = Modifier.size(18.dp)
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = protocol.label,
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
                         color = CrispWhite,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -476,15 +505,16 @@ fun CustomApiProviderForm(
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowDown,
                         contentDescription = null,
-                        tint = CoolGrey
+                        tint = CoolGrey,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
         }
 
-        // 5. Collapsible Advanced API Configuration card (collapsed by default)
+        // 5. Collapsible Advanced API Configuration (strictly single-line crisp header)
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(12.dp),
             color = SlateSurface,
             border = BorderStroke(1.dp, if (advancedExpanded) CyanGlowBorder.copy(alpha = 0.55f) else SlateBorder),
             modifier = Modifier.fillMaxWidth()
@@ -493,9 +523,9 @@ fun CustomApiProviderForm(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(58.dp)
+                        .height(46.dp)
                         .clickable { advancedExpanded = !advancedExpanded }
-                        .padding(horizontal = 16.dp)
+                        .padding(horizontal = 12.dp)
                         .testTag("custom_advanced_toggle"),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -503,20 +533,26 @@ fun CustomApiProviderForm(
                         imageVector = Icons.Outlined.Tune,
                         contentDescription = null,
                         tint = if (advancedExpanded) NeonCyan else CoolGrey,
-                        modifier = Modifier.size(21.dp)
+                        modifier = Modifier.size(18.dp)
                     )
-                    Spacer(modifier = Modifier.width(12.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = stringResource(R.string.custom_advanced_config),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
                         color = CrispWhite,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
                     Icon(
                         imageVector = if (advancedExpanded) Icons.Rounded.KeyboardArrowUp
-                            else Icons.Rounded.KeyboardArrowDown,
+                        else Icons.Rounded.KeyboardArrowDown,
                         contentDescription = null,
-                        tint = CoolGrey
+                        tint = CoolGrey,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
 
@@ -524,23 +560,25 @@ fun CustomApiProviderForm(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                            .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        // Request Timeout (15s–60s)
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
                                     text = stringResource(R.string.custom_timeout_label),
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                                     color = CoolGrey
                                 )
                                 Text(
                                     text = "${timeoutSeconds}s",
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.sp
+                                    ),
                                     color = NeonCyan
                                 )
                             }
@@ -557,31 +595,30 @@ fun CustomApiProviderForm(
                             )
                         }
 
-                        // Optional Voice/TTS Endpoint Override
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 text = stringResource(R.string.custom_voice_override_label),
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                                 color = CoolGrey
                             )
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(10.dp),
                                 color = NavyNavBar,
                                 border = BorderStroke(1.dp, SlateBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(48.dp)
+                                    .height(42.dp)
                             ) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .padding(horizontal = 12.dp),
+                                        .padding(horizontal = 10.dp),
                                     contentAlignment = Alignment.CenterStart
                                 ) {
                                     if (voiceEndpointOverride.isEmpty()) {
                                         Text(
                                             text = "https://api.openai.com/v1",
-                                            style = MaterialTheme.typography.bodyMedium,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                                             color = MutedGrey,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
@@ -592,7 +629,10 @@ fun CustomApiProviderForm(
                                         onValueChange = { voiceEndpointOverride = it.replace("\n", "").replace("\r", "") },
                                         singleLine = true,
                                         maxLines = 1,
-                                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = CrispWhite),
+                                        textStyle = MaterialTheme.typography.bodySmall.copy(
+                                            color = CrispWhite,
+                                            fontSize = 12.sp
+                                        ),
                                         cursorBrush = SolidColor(NeonCyan),
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -602,8 +642,7 @@ fun CustomApiProviderForm(
                             }
                         }
 
-                        // Custom Headers
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -611,7 +650,7 @@ fun CustomApiProviderForm(
                             ) {
                                 Text(
                                     text = stringResource(R.string.custom_headers_label),
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                                     color = CoolGrey
                                 )
                                 TextButton(
@@ -622,13 +661,13 @@ fun CustomApiProviderForm(
                                         imageVector = Icons.Rounded.Add,
                                         contentDescription = null,
                                         tint = NeonCyan,
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(15.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
                                     Text(
                                         text = stringResource(R.string.custom_add_header),
                                         color = NeonCyan,
-                                        style = MaterialTheme.typography.labelLarge
+                                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp)
                                     )
                                 }
                             }
@@ -636,7 +675,7 @@ fun CustomApiProviderForm(
                             headers.forEachIndexed { index, header ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     HeaderTextField(
@@ -652,14 +691,13 @@ fun CustomApiProviderForm(
                                         modifier = Modifier.weight(1.1f)
                                     )
                                     IconButton(
-                                        onClick = { headers.removeAt(index) },
-                                        modifier = Modifier.size(48.dp)
+                                        onClick = { headers.removeAt(index) }
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.DeleteOutline,
                                             contentDescription = stringResource(R.string.cd_remove_header),
                                             tint = CoolGrey,
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(17.dp)
                                         )
                                     }
                                 }
@@ -675,27 +713,27 @@ fun CustomApiProviderForm(
             statusMessage?.let { msg ->
                 val tint = if (statusIsError) CallRed else StatusGreen
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = tint.copy(alpha = 0.14f),
                     border = BorderStroke(1.dp, tint.copy(alpha = 0.42f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
                         text = msg,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                         color = tint,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                     )
                 }
             }
         }
 
-        // Bottom Action Row: 2 Equal-Width Rounded Buttons Side by Side (Test | Save)
+        // Slim Bottom Action Row: Test | Save (or Update)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 4.dp, bottom = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(top = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Surface(
                 onClick = {
@@ -711,12 +749,12 @@ fun CustomApiProviderForm(
                     }
                 },
                 enabled = canTest,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(12.dp),
                 color = SlateSurface,
                 border = BorderStroke(1.dp, if (canTest) CyanGlowBorder.copy(alpha = 0.55f) else SlateBorder),
                 modifier = Modifier
                     .weight(1f)
-                    .height(54.dp)
+                    .height(46.dp)
                     .testTag("custom_test_button")
             ) {
                 Row(
@@ -726,7 +764,7 @@ fun CustomApiProviderForm(
                 ) {
                     if (isTestingConnection) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
                             color = NeonCyan
                         )
@@ -735,15 +773,15 @@ fun CustomApiProviderForm(
                             imageVector = Icons.Outlined.Science,
                             contentDescription = null,
                             tint = if (canTest) CrispWhite else MutedGrey,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = stringResource(R.string.custom_test_button),
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 16.sp
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
                         ),
                         color = if (canTest) CrispWhite else MutedGrey
                     )
@@ -753,26 +791,26 @@ fun CustomApiProviderForm(
             Surface(
                 onClick = {
                     if (canSave) {
-                        onSaveCustomConfig(
+                        onSaveCustomProvider(
+                            editingProfile?.id,
                             baseUrl,
                             apiKey,
-                            apiKey.isBlank() && CustomApiProtocol.isLocalEndpoint(baseUrl),
+                            apiKey.isBlank(),
                             modelId,
                             protocol,
                             headers.toList(),
                             timeoutSeconds,
                             voiceEndpointOverride
                         )
-                        apiKey = ""
                     }
                 },
                 enabled = canSave,
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(12.dp),
                 color = SlateSurface,
                 border = BorderStroke(1.dp, if (canSave) CyanGlowBorder else SlateBorder),
                 modifier = Modifier
                     .weight(1f)
-                    .height(54.dp)
+                    .height(46.dp)
                     .testTag("custom_save_button")
             ) {
                 Row(
@@ -784,14 +822,16 @@ fun CustomApiProviderForm(
                         imageVector = Icons.Outlined.Save,
                         contentDescription = null,
                         tint = if (canSave) CrispWhite else MutedGrey,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(18.dp)
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = stringResource(R.string.custom_save_button),
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.Medium,
-                            fontSize = 16.sp
+                        text = stringResource(
+                            if (isEditing) R.string.custom_update_button else R.string.custom_save_button
+                        ),
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp
                         ),
                         color = if (canSave) CrispWhite else MutedGrey
                     )
@@ -807,14 +847,14 @@ fun CustomApiProviderForm(
             onDismissRequest = { modelSheetOpen = false },
             sheetState = sheetState,
             containerColor = NavyNavBar,
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -823,37 +863,37 @@ fun CustomApiProviderForm(
                 ) {
                     Text(
                         text = stringResource(R.string.custom_model_id),
-                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = CrispWhite
                     )
                     Text(
                         text = "${discoveredModels.size} found",
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelMedium,
                         color = CoolGrey
                     )
                 }
 
                 if (discoveredModels.isEmpty()) {
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
                         color = SlateSurface,
                         border = BorderStroke(1.dp, SlateBorder),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
                             text = stringResource(R.string.custom_no_models_hint),
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.bodySmall,
                             color = CoolGrey,
-                            modifier = Modifier.padding(16.dp)
+                            modifier = Modifier.padding(14.dp)
                         )
                     }
                 } else {
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 380.dp)
+                            .heightIn(max = 360.dp)
                             .testTag("custom_model_sheet_list"),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(discoveredModels, key = { it }) { id ->
                             val isSelected = id == modelId
@@ -862,7 +902,7 @@ fun CustomApiProviderForm(
                                     modelId = id
                                     modelSheetOpen = false
                                 },
-                                shape = RoundedCornerShape(14.dp),
+                                shape = RoundedCornerShape(12.dp),
                                 color = if (isSelected) CyanGlowWash else SlateSurface,
                                 border = BorderStroke(1.dp, if (isSelected) CyanGlowBorder else SlateBorder),
                                 modifier = Modifier.fillMaxWidth()
@@ -870,13 +910,13 @@ fun CustomApiProviderForm(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
                                         text = id,
-                                        style = MaterialTheme.typography.bodyLarge.copy(
+                                        style = MaterialTheme.typography.bodyMedium.copy(
                                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
                                         ),
                                         color = if (isSelected) NeonCyan else CrispWhite,
@@ -890,7 +930,7 @@ fun CustomApiProviderForm(
                                             imageVector = Icons.Rounded.Check,
                                             contentDescription = null,
                                             tint = NeonCyan,
-                                            modifier = Modifier.size(20.dp)
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                 }
@@ -910,18 +950,18 @@ fun CustomApiProviderForm(
             onDismissRequest = { protocolSheetOpen = false },
             sheetState = sheetState,
             containerColor = NavyNavBar,
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
                     text = stringResource(R.string.custom_api_protocol),
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                     color = CrispWhite
                 )
                 CustomApiProtocol.entries.forEach { option ->
@@ -931,7 +971,7 @@ fun CustomApiProviderForm(
                             protocol = option
                             protocolSheetOpen = false
                         },
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
                         color = if (isSelected) CyanGlowWash else SlateSurface,
                         border = BorderStroke(1.dp, if (isSelected) CyanGlowBorder else SlateBorder),
                         modifier = Modifier
@@ -941,20 +981,20 @@ fun CustomApiProviderForm(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = option.label,
-                                    style = MaterialTheme.typography.titleMedium.copy(
-                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
                                     ),
                                     color = if (isSelected) NeonCyan else CrispWhite
                                 )
                                 Text(
                                     text = option.subtitle,
-                                    style = MaterialTheme.typography.bodySmall,
+                                    style = MaterialTheme.typography.labelSmall,
                                     color = CoolGrey
                                 )
                             }
@@ -963,7 +1003,7 @@ fun CustomApiProviderForm(
                                     imageVector = Icons.Rounded.Check,
                                     contentDescription = null,
                                     tint = NeonCyan,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
@@ -983,10 +1023,10 @@ private fun HeaderTextField(
     modifier: Modifier = Modifier
 ) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         color = NavyNavBar,
         border = BorderStroke(1.dp, SlateBorder),
-        modifier = modifier.height(44.dp)
+        modifier = modifier.height(40.dp)
     ) {
         Box(
             modifier = Modifier
@@ -997,7 +1037,7 @@ private fun HeaderTextField(
             if (value.isEmpty()) {
                 Text(
                     text = placeholder,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                     color = MutedGrey,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -1008,7 +1048,10 @@ private fun HeaderTextField(
                 onValueChange = { onValueChange(it.replace("\n", "").replace("\r", "")) },
                 singleLine = true,
                 maxLines = 1,
-                textStyle = MaterialTheme.typography.bodySmall.copy(color = CrispWhite),
+                textStyle = MaterialTheme.typography.bodySmall.copy(
+                    color = CrispWhite,
+                    fontSize = 12.sp
+                ),
                 cursorBrush = SolidColor(NeonCyan),
                 modifier = Modifier.fillMaxWidth()
             )

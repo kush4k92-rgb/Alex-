@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -82,6 +83,7 @@ fun ChatView(
     onStartVoice: () -> Unit,
     onSendMessage: () -> Unit,
     onRetryMessage: () -> Unit = {},
+    failoverNotice: String? = null,
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -105,6 +107,31 @@ fun ChatView(
                 onOpenMenu = onOpenMenu,
                 onOpenAiHub = onOpenAiHub
             )
+
+            AnimatedVisibility(visible = !failoverNotice.isNullOrBlank()) {
+                failoverNotice?.let { notice ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = SlateSurfaceAlt,
+                            border = BorderStroke(1.dp, CyanGlowBorder.copy(alpha = 0.7f)),
+                            modifier = Modifier.testTag("chat_failover_notice")
+                        ) {
+                            Text(
+                                text = notice,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCyan,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
 
             LazyColumn(
                 state = listState,

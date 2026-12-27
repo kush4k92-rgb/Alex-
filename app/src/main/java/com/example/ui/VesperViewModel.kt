@@ -18,6 +18,8 @@ import com.example.core.config.CustomApiProtocol
 import com.example.core.config.CustomHeader
 import com.example.core.config.ModelDetectResult
 import com.example.core.config.ModelDetector
+import com.example.core.config.ProviderRouter
+import com.example.core.config.SavedProviderProfile
 import com.example.core.config.VoiceProvider
 import com.example.core.personas.PersonaManager
 import com.example.core.sessions.SessionMessage
@@ -33,6 +35,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -56,10 +59,12 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     private val appContext = application.applicationContext
     val configRepository = ConfigRepository(appContext)
     val sessionRepository = SessionRepository(appContext)
+    val providerRouter = ProviderRouter()
     private val chatEngine = ChatEngine()
     val voiceController = VoiceSessionController(
         context = appContext,
-        configRepository = configRepository
+        configRepository = configRepository,
+        providerRouter = providerRouter
     )
 
     val config: StateFlow<AppConfig> = configRepository.config
@@ -69,6 +74,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     val outputAmplitude: StateFlow<Float> = voiceController.outputAmplitude
     val isMuted: StateFlow<Boolean> = voiceController.isMuted
     val bargeInPulse: StateFlow<Long> = voiceController.bargeInPulse
+    val voiceFailoverNotice: StateFlow<String?> = voiceController.failoverNotice
     val previewState: StateFlow<PreviewState> = voiceController.previewPlayer.state
 
     private val _currentScreen = MutableStateFlow<VesperScreen>(VesperScreen.Home)
@@ -96,6 +102,9 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     private val _isChatStreaming = MutableStateFlow(false)
     val isChatStreaming: StateFlow<Boolean> = _isChatStreaming.asStateFlow()
 
+    private val _chatFailoverNotice = MutableStateFlow<String?>(null)
+    val chatFailoverNotice: StateFlow<String?> = _chatFailoverNotice.asStateFlow()
+
     private val _isDetectingModels = MutableStateFlow(false)
     val isDetectingModels: StateFlow<Boolean> = _isDetectingModels.asStateFlow()
 
@@ -108,8 +117,31 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     private val _providerStatusIsError = MutableStateFlow(false)
     val providerStatusIsError: StateFlow<Boolean> = _providerStatusIsError.asStateFlow()
 
+    private val _editingProfile = MutableStateFlow<SavedProviderProfile?>(null)
+    val editingProfile: StateFlow<SavedProviderProfile?> = _editingProfile.asStateFlow()
+
+    private val _editingApiKey = MutableStateFlow("")
+    val editingApiKey: StateFlow<String> = _editingApiKey.asStateFlow()
+
+    private val _formResetToken = MutableStateFlow(0)
+    val formResetToken: StateFlow<Int> = _formResetToken.asStateFlow()
+
+    private val _cooldownSecondsByProvider = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val cooldownSecondsByProvider: StateFlow<Map<String, Int>> = _cooldownSecondsByProvider.asStateFlow()
+
+    private var lastDeletedProvider: Pair<SavedProviderProfile, String>? = null
     private var chatJob: Job? = null
+    private var noticeDismissJob: Job? = null
     private var lastSentAttachment: ChatAttachment? = null
+
+    init {
+        viewModelScope.launch {
+            while (true) {
+                _cooldownSecondsByProvider.value = providerRouter.activeCooldownsSnapshot()
+                delay(1_000L)
+            }
+        }
+    }
 
     fun setMenuOpen(open: Boolean) {
         _isMenuOpen.value = open
@@ -185,7 +217,12 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
 
     fun navigateBack() {
         when (_currentScreen.value) {
-            VesperScreen.AiProvider, VesperScreen.VoiceStudio -> {
+            VesperScreen.AiProvider -> {
+                _editingProfile.value = null
+                _editingApiKey.value = ""
+                _currentScreen.value = VesperScreen.AiHub
+            }
+            VesperScreen.VoiceStudio -> {
                 voiceController.stopPreview()
                 _currentScreen.value = VesperScreen.AiHub
             }
@@ -195,10 +232,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             VesperScreen.ActiveVoice -> {
                 endActiveVoiceSession()
             }
-            VesperScreen.Chat -> {
-                if (_isMenuOpen.value) _isMenuOpen.value = false
-            }
-            VesperScreen.Home -> {
+            VesperScreen.Chat, VesperScreen.Home -> {
                 if (_isMenuOpen.value) _isMenuOpen.value = false
             }
         }
@@ -212,6 +246,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         _messages.value = emptyList()
         _inputText.value = ""
         _pendingAttachment.value = null
+        _chatFailoverNotice.value = null
         _currentScreen.value = VesperScreen.Home
     }
 
@@ -229,6 +264,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         }
         _inputText.value = ""
         _pendingAttachment.value = null
+        _chatFailoverNotice.value = null
         _currentScreen.value = VesperScreen.Chat
     }
 
@@ -267,42 +303,73 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         sendChatInternal(text = text, attachment = attachment)
     }
 
+    private fun showChatFailoverNotice(text: String) {
+        noticeDismissJob?.cancel()
+        _chatFailoverNotice.value = text
+        noticeDismissJob = viewModelScope.launch {
+            delay(4_500L)
+            _chatFailoverNotice.value = null
+        }
+    }
+
     private fun sendChatInternal(text: String, attachment: ChatAttachment?) {
         val cfg = config.value
-        val isCustom = cfg.apiMode == ApiMode.CUSTOM
-        val apiKey = if (isCustom) {
-            configRepository.getCustomApiKey()
-        } else {
-            configRepository.getDirectApiKey(cfg.provider)
-        }
+        val candidates = providerRouter.buildChatCandidates(cfg.savedProviders)
         lastSentAttachment = attachment
 
-        val preflightError = when {
-            isCustom && cfg.customBaseUrl.isBlank() ->
-                "Add your Custom API Base URL in Add Provider to start chatting."
-            isCustom && cfg.customModelId.isBlank() ->
-                "Enter or discover a Model ID in Add Provider to start chatting."
-            !isCustom && apiKey.isBlank() ->
-                "Add your ${cfg.provider.displayName} API key in AI Provider to start chatting."
-            else -> null
+        if (candidates.isEmpty()) {
+            // Check legacy single-provider fallback before showing error
+            val isCustom = cfg.apiMode == ApiMode.CUSTOM
+            val legacyKey = if (isCustom) configRepository.getCustomApiKey()
+            else configRepository.getDirectApiKey(cfg.provider)
+            val legacyReady = if (isCustom) {
+                cfg.customBaseUrl.isNotBlank() && cfg.customModelId.isNotBlank() &&
+                    (legacyKey.isNotBlank() || CustomApiProtocol.isLocalEndpoint(cfg.customBaseUrl))
+            } else {
+                legacyKey.isNotBlank()
+            }
+            if (!legacyReady) {
+                val userMsg = ChatMessage(
+                    role = ChatRole.USER,
+                    text = text,
+                    attachmentName = attachment?.displayName,
+                    attachmentMimeType = attachment?.mimeType
+                )
+                val errMsg = ChatMessage(
+                    role = ChatRole.ASSISTANT,
+                    text = "Add and enable a provider in AI Provider to start chatting.",
+                    isError = true
+                )
+                ensureSessionStarted()
+                _messages.update { it + userMsg + errMsg }
+                _currentScreen.value = VesperScreen.Chat
+                return
+            }
         }
 
-        if (preflightError != null) {
-            val userMsg = ChatMessage(
-                role = ChatRole.USER,
-                text = text,
-                attachmentName = attachment?.displayName,
-                attachmentMimeType = attachment?.mimeType
+        val activeCandidates = if (candidates.isNotEmpty()) {
+            candidates
+        } else {
+            listOf(
+                SavedProviderProfile(
+                    id = "legacy",
+                    apiMode = cfg.apiMode,
+                    displayName = if (cfg.apiMode == ApiMode.DIRECT) {
+                        SavedProviderProfile.shortDirectName(cfg.provider)
+                    } else {
+                        SavedProviderProfile.inferCustomDisplayName(cfg.customBaseUrl)
+                    },
+                    directProvider = cfg.provider,
+                    baseUrl = cfg.customBaseUrl,
+                    modelId = cfg.activeChatModel,
+                    protocol = cfg.customProtocol,
+                    customHeaders = cfg.customHeaders,
+                    timeoutSeconds = cfg.customTimeoutSeconds,
+                    voiceEndpointOverride = cfg.customVoiceEndpointOverride,
+                    personaId = cfg.selectedPersonaId,
+                    hasApiKey = true
+                )
             )
-            val errMsg = ChatMessage(
-                role = ChatRole.ASSISTANT,
-                text = preflightError,
-                isError = true
-            )
-            ensureSessionStarted()
-            _messages.update { it + userMsg + errMsg }
-            _currentScreen.value = VesperScreen.Chat
-            return
         }
 
         ensureSessionStarted()
@@ -325,54 +392,46 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         _isChatStreaming.value = true
         _currentScreen.value = VesperScreen.Chat
 
+        val primaryProfile = activeCandidates.first()
         val voice = VoiceRegistry.findById(cfg.selectedVoiceId)
-        val persona = PersonaManager.findById(cfg.selectedPersonaId)
+        val persona = PersonaManager.findById(primaryProfile.personaId)
         val systemInstruction = PersonaManager.buildSystemInstruction(
             persona = persona,
             voice = voice,
             isVoiceMode = false
         )
 
-        val streamTimeoutMs = if (isCustom) {
-            (cfg.customTimeoutSeconds.coerceIn(
-                AppConfig.MIN_CUSTOM_TIMEOUT_SEC,
-                AppConfig.MAX_CUSTOM_TIMEOUT_SEC
-            ) + 10) * 1000L
-        } else {
-            45_000L
-        }
+        val totalTimeoutMs = (activeCandidates.size.coerceAtLeast(1) * 45_000L).coerceAtMost(120_000L)
 
         chatJob?.cancel()
         chatJob = viewModelScope.launch {
             val buffer = StringBuilder()
             try {
-                withTimeout(streamTimeoutMs) {
-                    val replyFlow = if (isCustom) {
-                        chatEngine.streamCustomReply(
-                            baseUrl = cfg.customBaseUrl,
-                            apiKey = apiKey,
-                            modelId = cfg.customModelId,
-                            protocol = cfg.customProtocol,
-                            customHeaders = cfg.customHeaders,
-                            timeoutSeconds = cfg.customTimeoutSeconds,
-                            systemInstruction = systemInstruction,
-                            history = historySnapshot,
-                            attachment = attachment
-                        )
-                    } else {
-                        chatEngine.streamReply(
-                            provider = cfg.provider,
-                            apiMode = cfg.apiMode,
-                            customBaseUrl = cfg.customBaseUrl,
-                            apiKey = apiKey,
-                            model = cfg.activeChatModel,
-                            fallbackModels = cfg.fallbackChatModels,
-                            systemInstruction = systemInstruction,
-                            history = historySnapshot,
-                            attachment = attachment
-                        )
-                    }
-                    replyFlow.collect { delta ->
+                withTimeout(totalTimeoutMs) {
+                    chatEngine.streamWithFailover(
+                        router = providerRouter,
+                        candidates = activeCandidates,
+                        resolveApiKey = { profile ->
+                            if (profile.id == "legacy") {
+                                if (profile.apiMode == ApiMode.CUSTOM) configRepository.getCustomApiKey()
+                                else configRepository.getDirectApiKey(profile.directProvider)
+                            } else {
+                                configRepository.getSavedProviderApiKey(profile.id).ifBlank {
+                                    if (profile.apiMode == ApiMode.DIRECT) configRepository.getDirectApiKey(profile.directProvider)
+                                    else configRepository.getCustomApiKey()
+                                }
+                            }
+                        },
+                        systemInstruction = systemInstruction,
+                        history = historySnapshot,
+                        attachment = attachment,
+                        onProviderSwitched = { switchedProfile, isFailover ->
+                            if (isFailover) {
+                                showChatFailoverNotice(ProviderRouter.failoverLabel(switchedProfile))
+                                _cooldownSecondsByProvider.value = providerRouter.activeCooldownsSnapshot()
+                            }
+                        }
+                    ).collect { delta ->
                         buffer.append(delta)
                         val currentText = buffer.toString()
                         _messages.update { list ->
@@ -397,7 +456,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                 _messages.update { list ->
                     list.map {
                         if (it.id == assistantMsgId) it.copy(
-                            text = "Request timed out. Tap Retry to try again.",
+                            text = "Request timed out across active providers. Tap Retry to try again.",
                             isStreaming = false,
                             isError = true
                         ) else it
@@ -417,6 +476,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             } finally {
+                _cooldownSecondsByProvider.value = providerRouter.activeCooldownsSnapshot()
                 _isChatStreaming.value = false
             }
         }
@@ -446,10 +506,6 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                 "$speaker: ${it.text.take(300)}"
             }
         voiceController.startSession(config = config.value, conversationContext = contextSummary)
-    }
-
-    fun retryActiveVoiceSession() {
-        startActiveVoiceSession()
     }
 
     fun endActiveVoiceSession() {
@@ -501,16 +557,14 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         enteredApiKey: String
     ) {
         val keyToUse = enteredApiKey.trim().ifEmpty {
-            configRepository.getApiKey(provider, apiMode)
+            _editingProfile.value?.takeIf { it.apiMode == ApiMode.DIRECT && it.directProvider == provider }
+                ?.let { configRepository.getSavedProviderApiKey(it.id) }
+                .orEmpty()
+                .ifBlank { configRepository.getDirectApiKey(provider) }
         }
         if (keyToUse.isBlank()) {
             _providerStatusIsError.value = true
             _providerStatusMessage.value = "Enter an API key first to detect models."
-            return
-        }
-        if (apiMode == ApiMode.CUSTOM && customBaseUrl.isBlank()) {
-            _providerStatusIsError.value = true
-            _providerStatusMessage.value = "Enter a Custom Base URL first."
             return
         }
 
@@ -527,11 +581,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                 is ModelDetectResult.Success -> {
                     configRepository.saveDetectedModels(provider, result.models)
                     _providerStatusIsError.value = false
-                    _providerStatusMessage.value = if (result.models.isEmpty()) {
-                        "Connected, using default model list."
-                    } else {
-                        "Detected ${result.models.size} models."
-                    }
+                    _providerStatusMessage.value = "Detected ${result.models.size} models • ${result.latencyMs}ms"
                 }
                 is ModelDetectResult.Failure -> {
                     _providerStatusIsError.value = true
@@ -556,7 +606,12 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val keyToUse = enteredApiKey.trim().ifEmpty {
-            if (CustomApiProtocol.isLocalEndpoint(cleanUrl)) "" else configRepository.getCustomApiKey()
+            _editingProfile.value?.takeIf { it.apiMode == ApiMode.CUSTOM }
+                ?.let { configRepository.getSavedProviderApiKey(it.id) }
+                .orEmpty()
+                .ifBlank {
+                    if (CustomApiProtocol.isLocalEndpoint(cleanUrl)) "" else configRepository.getCustomApiKey()
+                }
         }
 
         _isDetectingModels.value = true
@@ -600,7 +655,12 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val keyToUse = enteredApiKey.trim().ifEmpty {
-            if (CustomApiProtocol.isLocalEndpoint(cleanUrl)) "" else configRepository.getCustomApiKey()
+            _editingProfile.value?.takeIf { it.apiMode == ApiMode.CUSTOM }
+                ?.let { configRepository.getSavedProviderApiKey(it.id) }
+                .orEmpty()
+                .ifBlank {
+                    if (CustomApiProtocol.isLocalEndpoint(cleanUrl)) "" else configRepository.getCustomApiKey()
+                }
         }
 
         _isTestingConnection.value = true
@@ -629,32 +689,49 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun saveDirectConfig(
+    fun saveDirectProvider(
+        editingId: String?,
         provider: VoiceProvider,
         enteredApiKey: String,
         model: String,
         personaId: String
     ) {
-        val effectiveKey = enteredApiKey.trim().ifEmpty {
-            configRepository.getDirectApiKey(provider)
-        }
-        if (effectiveKey.isBlank()) {
+        val trimmedKey = enteredApiKey.trim()
+        val existingKey = if (editingId != null) configRepository.getSavedProviderApiKey(editingId) else ""
+        if (trimmedKey.isBlank() && existingKey.isBlank()) {
             _providerStatusIsError.value = true
             _providerStatusMessage.value = "Enter your ${provider.displayName} API key."
             return
         }
 
-        configRepository.saveDirectConfig(
-            provider = provider,
-            apiKey = enteredApiKey.trim(),
-            model = model,
+        val profile = SavedProviderProfile(
+            id = editingId ?: UUID.randomUUID().toString(),
+            apiMode = ApiMode.DIRECT,
+            displayName = SavedProviderProfile.shortDirectName(provider),
+            directProvider = provider,
+            modelId = model.trim().ifBlank { provider.defaultModel },
             personaId = personaId
         )
+
+        val saved = configRepository.upsertSavedProvider(
+            profile = profile,
+            apiKey = trimmedKey,
+            clearKeyIfBlank = false
+        )
+        providerRouter.clearCooldown(saved.id)
+        _editingProfile.value = null
+        _editingApiKey.value = ""
+        _formResetToken.update { it + 1 }
         _providerStatusIsError.value = false
-        _providerStatusMessage.value = "Saved and ready."
+        _providerStatusMessage.value = if (editingId != null) {
+            "Updated ${saved.displayName}."
+        } else {
+            "Saved ${saved.displayName} to Saved Providers."
+        }
     }
 
-    fun saveCustomConfig(
+    fun saveCustomProvider(
+        editingId: String?,
         baseUrl: String,
         enteredApiKey: String,
         clearKeyIfBlank: Boolean,
@@ -670,24 +747,77 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             _providerStatusMessage.value = "Enter a Base URL."
             return
         }
-        if (modelId.trim().isBlank()) {
+        val cleanModel = modelId.trim()
+        if (cleanModel.isBlank()) {
             _providerStatusIsError.value = true
             _providerStatusMessage.value = "Enter or discover a Model ID."
             return
         }
 
-        configRepository.saveCustomConfig(
+        val profile = SavedProviderProfile(
+            id = editingId ?: UUID.randomUUID().toString(),
+            apiMode = ApiMode.CUSTOM,
+            displayName = SavedProviderProfile.inferCustomDisplayName(cleanUrl),
             baseUrl = cleanUrl,
-            apiKey = enteredApiKey.trim(),
-            clearKeyIfBlank = clearKeyIfBlank,
-            modelId = modelId.trim(),
+            modelId = cleanModel,
             protocol = protocol,
             customHeaders = headers,
             timeoutSeconds = timeoutSec,
-            voiceEndpointOverride = voiceEndpointOverride.trim()
+            voiceEndpointOverride = voiceEndpointOverride.trim(),
+            personaId = config.value.selectedPersonaId
         )
+
+        val saved = configRepository.upsertSavedProvider(
+            profile = profile,
+            apiKey = enteredApiKey.trim(),
+            clearKeyIfBlank = clearKeyIfBlank
+        )
+        providerRouter.clearCooldown(saved.id)
+        _editingProfile.value = null
+        _editingApiKey.value = ""
+        _formResetToken.update { it + 1 }
         _providerStatusIsError.value = false
-        _providerStatusMessage.value = "Custom provider saved and active."
+        _providerStatusMessage.value = if (editingId != null) {
+            "Updated ${saved.displayName}."
+        } else {
+            "Saved ${saved.displayName} to Saved Providers."
+        }
+    }
+
+    fun startEditProvider(profile: SavedProviderProfile) {
+        _editingApiKey.value = configRepository.getSavedProviderApiKey(profile.id)
+        _editingProfile.value = profile
+        _providerStatusMessage.value = null
+    }
+
+    fun cancelEditProvider() {
+        _editingProfile.value = null
+        _editingApiKey.value = ""
+        _formResetToken.update { it + 1 }
+        _providerStatusMessage.value = null
+    }
+
+    fun toggleProviderEnabled(providerId: String) {
+        configRepository.toggleSavedProviderEnabled(providerId)
+        providerRouter.clearCooldown(providerId)
+    }
+
+    fun toggleProviderPin(providerId: String) {
+        configRepository.toggleSavedProviderPin(providerId)
+    }
+
+    fun deleteProvider(profile: SavedProviderProfile) {
+        if (_editingProfile.value?.id == profile.id) {
+            cancelEditProvider()
+        }
+        providerRouter.clearCooldown(profile.id)
+        lastDeletedProvider = configRepository.deleteSavedProvider(profile.id)
+    }
+
+    fun undoDeleteProvider() {
+        val (profile, key) = lastDeletedProvider ?: return
+        lastDeletedProvider = null
+        configRepository.restoreSavedProvider(profile, key)
     }
 
     private fun ensureSessionStarted() {
@@ -731,6 +861,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         cancelChatStreaming()
+        noticeDismissJob?.cancel()
         voiceController.release()
     }
 

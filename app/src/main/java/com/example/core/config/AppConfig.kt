@@ -94,7 +94,8 @@ data class AppConfig(
     val outputVolume: Float = 1.0f,
     val speechSpeed: Float = 1.0f,
     val savedKeyProviders: Set<String> = emptySet(),
-    val hasCustomKey: Boolean = false
+    val hasCustomKey: Boolean = false,
+    val savedProviders: List<SavedProviderProfile> = emptyList()
 ) {
     val activeModel: String
         get() = if (apiMode == ApiMode.CUSTOM) {
@@ -156,14 +157,15 @@ data class AppConfig(
         }
 
     val hasActiveApiKey: Boolean
-        get() = if (apiMode == ApiMode.CUSTOM) {
-            hasCustomKey || CustomApiProtocol.isLocalEndpoint(customBaseUrl)
-        } else {
-            provider.id in savedKeyProviders
-        }
+        get() = savedProviders.any { it.isEnabled && (it.hasApiKey || (it.apiMode == ApiMode.CUSTOM && CustomApiProtocol.isLocalEndpoint(it.baseUrl))) } ||
+            if (apiMode == ApiMode.CUSTOM) {
+                hasCustomKey || CustomApiProtocol.isLocalEndpoint(customBaseUrl)
+            } else {
+                provider.id in savedKeyProviders
+            }
 
     val isConfigured: Boolean
-        get() = if (apiMode == ApiMode.CUSTOM) {
+        get() = savedProviders.any { it.isEnabled } || if (apiMode == ApiMode.CUSTOM) {
             customBaseUrl.isNotBlank() && customModelId.isNotBlank()
         } else {
             provider.id in savedKeyProviders
