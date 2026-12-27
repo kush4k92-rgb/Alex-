@@ -25,12 +25,22 @@
     <!-- Slide-Out Menu Drawer -->
     <string name="drawer_new_chat">New Chat</string>
     <string name="drawer_recent">Recent</string>
+    <string name="drawer_saved">Saved</string>
+    <string name="drawer_all">All</string>
     <string name="drawer_empty_recent">No conversations yet</string>
+    <string name="drawer_selected_count">%1$d selected</string>
+    <string name="drawer_select_all">Select All</string>
+    <string name="drawer_deselect_all">Clear</string>
+    <string name="rename_chat_title">Rename Chat</string>
+    <string name="rename_chat_placeholder">Enter chat title</string>
+    <string name="chat_deleted_msg">Deleted chat</string>
+    <string name="chats_deleted_msg">Deleted %1$d chats</string>
     <string name="delete_session_title">Delete conversation?</string>
     <string name="delete_session_body">Remove \"%1$s\" from your recent history?</string>
     <string name="action_delete">Delete</string>
     <string name="action_cancel">Cancel</string>
     <string name="action_retry">Retry</string>
+    <string name="action_save">Save</string>
 
     <!-- Settings, AI Hub & Sub-screens -->
     <string name="settings_title">Settings</string>
@@ -109,5 +119,10 @@
     <string name="cd_edit_provider">Edit saved provider</string>
     <string name="cd_delete_provider">Delete saved provider</string>
     <string name="cd_toggle_provider">Enable or disable provider</string>
+    <string name="cd_save_chat">Save or pin chat</string>
+    <string name="cd_rename_chat">Rename chat</string>
+    <string name="cd_delete_chat">Delete chat</string>
+    <string name="cd_bulk_select">Select chats to delete</string>
+    <string name="cd_toggle_recent">Toggle recent chats</string>
     <string name="cd_close">Close</string>
 </resources>

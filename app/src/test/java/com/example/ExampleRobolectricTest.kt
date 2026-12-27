@@ -9,6 +9,9 @@ import com.example.core.config.ApiMode
 import com.example.core.config.CustomApiProtocol
 import com.example.core.config.ProviderRouter
 import com.example.core.config.SavedProviderProfile
+import com.example.core.sessions.SessionMessage
+import com.example.core.sessions.SessionRecord
+import com.example.core.sessions.SessionRepository
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -95,5 +98,57 @@ class ExampleRobolectricTest {
     } finally {
       server.stop(0)
     }
+  }
+
+  @Test
+  fun `sessionRepository persists pin rename bulk delete and undo restore`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val repo = SessionRepository(context)
+    // Start clean for isolation
+    val existingIds = repo.sessions.value.map { it.id }.toSet()
+    if (existingIds.isNotEmpty()) repo.deleteSessions(existingIds)
+
+    val s1 = SessionRecord(
+      id = "s1",
+      title = "First Auto",
+      timestampMs = 1_000_000L,
+      durationSeconds = 30L,
+      voiceName = "Marcus",
+      personaTitle = "Senior Advisor",
+      messages = listOf(SessionMessage("user", "Hello"))
+    )
+    val s2 = SessionRecord(
+      id = "s2",
+      title = "Second Auto",
+      timestampMs = 2_000_000L,
+      durationSeconds = 40L,
+      voiceName = "Elena",
+      personaTitle = "Senior Advisor",
+      messages = listOf(SessionMessage("user", "Hi"))
+    )
+    repo.saveSession(s1)
+    repo.saveSession(s2)
+    assertEquals(listOf("s2", "s1"), repo.sessions.value.map { it.id })
+
+    // Pin older session s1 -> moves to top
+    repo.toggleSaved("s1")
+    assertEquals(listOf("s1", "s2"), repo.sessions.value.map { it.id })
+    assertTrue(repo.sessions.value.first { it.id == "s1" }.isSaved)
+
+    // Rename s1 -> custom title persists even when saveSession runs again with auto title
+    repo.renameSession("s1", "My Pinned Strategy")
+    repo.saveSession(s1.copy(title = "Overwritten Auto", isSaved = false, isCustomTitle = false))
+    val reloaded = SessionRepository(context).sessions.value.first { it.id == "s1" }
+    assertEquals("My Pinned Strategy", reloaded.title)
+    assertTrue(reloaded.isCustomTitle)
+    assertTrue(reloaded.isSaved)
+
+    // Bulk delete & undo restore
+    val deleted = repo.deleteSessions(setOf("s1", "s2"))
+    assertEquals(2, deleted.size)
+    assertTrue(repo.sessions.value.isEmpty())
+
+    repo.restoreSessions(deleted)
+    assertEquals(listOf("s1", "s2"), repo.sessions.value.map { it.id })
   }
 }

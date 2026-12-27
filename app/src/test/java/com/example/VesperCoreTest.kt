@@ -106,6 +106,66 @@ class VesperCoreTest {
     }
 
     @Test
+    fun sessionRecordSortsSavedFirstAndFormatsDateTime() {
+        val unsavedOlder = SessionRecord(
+            id = "u_old",
+            title = "Older Unsaved",
+            timestampMs = 1_000_000L,
+            durationSeconds = 30L,
+            voiceName = "Marcus",
+            personaTitle = "Senior Advisor",
+            messages = emptyList(),
+            isSaved = false
+        )
+        val unsavedNewest = SessionRecord(
+            id = "u_new",
+            title = "Newest Unsaved",
+            timestampMs = 5_000_000L,
+            durationSeconds = 45L,
+            voiceName = "Marcus",
+            personaTitle = "Senior Advisor",
+            messages = emptyList(),
+            isSaved = false
+        )
+        val savedEarlier = SessionRecord(
+            id = "s_early",
+            title = "Saved Earlier",
+            timestampMs = 2_000_000L,
+            durationSeconds = 60L,
+            voiceName = "Elena",
+            personaTitle = "Senior Advisor",
+            messages = emptyList(),
+            isSaved = true,
+            savedAtMs = 3_000_000L,
+            isCustomTitle = true
+        )
+        val savedMostRecent = SessionRecord(
+            id = "s_recent",
+            title = "Saved Most Recent",
+            timestampMs = 1_500_000L,
+            durationSeconds = 90L,
+            voiceName = "Elena",
+            personaTitle = "Senior Advisor",
+            messages = emptyList(),
+            isSaved = true,
+            savedAtMs = 9_000_000L,
+            isCustomTitle = true
+        )
+
+        val sorted = SessionRecord.sortSavedFirst(
+            listOf(unsavedOlder, savedEarlier, unsavedNewest, savedMostRecent)
+        )
+        assertEquals(
+            listOf("s_recent", "s_early", "u_new", "u_old"),
+            sorted.map { it.id }
+        )
+
+        val formatted = SessionRecord.formatDateTime(1_000_000L, 1_000_000L)
+        assertTrue(formatted.startsWith("Today • "))
+        assertTrue(formatted.contains(":"))
+    }
+
+    @Test
     fun audioPipelineRmsMeteringDetectsSilenceAndSpeech() {
         val silence = ByteArray(640)
         assertEquals(0f, AudioPipeline.computeNormalizedRms(silence, silence.size), 0.0001f)

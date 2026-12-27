@@ -9,7 +9,7 @@ import org.json.JSONObject
 
 /**
  * Local session history store persisted cleanly in SharedPreferences as JSON.
- * Ready to swap for Room or cloud sync in V2.0 without modifying UI code.
+ * Supports Saved/Pinned-first sorting, permanent custom titles, single delete, bulk delete, and Undo restore.
  */
 class SessionRepository(context: Context) {
 
@@ -22,14 +22,83 @@ class SessionRepository(context: Context) {
     val sessions: StateFlow<List<SessionRecord>> = _sessions.asStateFlow()
 
     fun saveSession(record: SessionRecord) {
-        val updated = (listOf(record) + _sessions.value.filterNot { it.id == record.id })
-            .take(MAX_SESSIONS)
+        val existing = _sessions.value.firstOrNull { it.id == record.id }
+        val merged = if (existing != null) {
+            record.copy(
+                title = if (existing.isCustomTitle) existing.title else record.title,
+                isCustomTitle = existing.isCustomTitle || record.isCustomTitle,
+                isSaved = existing.isSaved,
+                savedAtMs = existing.savedAtMs
+            )
+        } else {
+            record
+        }
+        val updated = SessionRecord.sortSavedFirst(
+            listOf(merged) + _sessions.value.filterNot { it.id == record.id }
+        ).take(MAX_SESSIONS)
         _sessions.value = updated
         persist(updated)
     }
 
-    fun deleteSession(sessionId: String) {
-        val updated = _sessions.value.filterNot { it.id == sessionId }
+    fun toggleSaved(sessionId: String) {
+        val now = System.currentTimeMillis()
+        val updated = SessionRecord.sortSavedFirst(
+            _sessions.value.map {
+                if (it.id == sessionId) {
+                    val nextSaved = !it.isSaved
+                    it.copy(
+                        isSaved = nextSaved,
+                        savedAtMs = if (nextSaved) now else 0L
+                    )
+                } else {
+                    it
+                }
+            }
+        )
+        _sessions.value = updated
+        persist(updated)
+    }
+
+    fun renameSession(sessionId: String, newTitle: String) {
+        val cleaned = newTitle.trim().replace(Regex("\\s+"), " ")
+        if (cleaned.isEmpty()) return
+        val updated = SessionRecord.sortSavedFirst(
+            _sessions.value.map {
+                if (it.id == sessionId) {
+                    it.copy(title = cleaned, isCustomTitle = true)
+                } else {
+                    it
+                }
+            }
+        )
+        _sessions.value = updated
+        persist(updated)
+    }
+
+    fun deleteSession(sessionId: String): SessionRecord? {
+        val target = _sessions.value.firstOrNull { it.id == sessionId } ?: return null
+        val updated = SessionRecord.sortSavedFirst(_sessions.value.filterNot { it.id == sessionId })
+        _sessions.value = updated
+        persist(updated)
+        return target
+    }
+
+    fun deleteSessions(sessionIds: Set<String>): List<SessionRecord> {
+        if (sessionIds.isEmpty()) return emptyList()
+        val targets = _sessions.value.filter { it.id in sessionIds }
+        if (targets.isEmpty()) return emptyList()
+        val updated = SessionRecord.sortSavedFirst(_sessions.value.filterNot { it.id in sessionIds })
+        _sessions.value = updated
+        persist(updated)
+        return targets
+    }
+
+    fun restoreSessions(records: List<SessionRecord>) {
+        if (records.isEmpty()) return
+        val restoredIds = records.map { it.id }.toSet()
+        val updated = SessionRecord.sortSavedFirst(
+            _sessions.value.filterNot { it.id in restoredIds } + records
+        ).take(MAX_SESSIONS)
         _sessions.value = updated
         persist(updated)
     }
@@ -38,7 +107,7 @@ class SessionRepository(context: Context) {
         val raw = prefs.getString(KEY_SESSIONS, null) ?: return emptyList()
         return try {
             val array = JSONArray(raw)
-            buildList {
+            val parsed = buildList {
                 for (i in 0 until array.length()) {
                     val obj = array.optJSONObject(i) ?: continue
                     val msgArray = obj.optJSONArray("messages") ?: JSONArray()
@@ -62,11 +131,15 @@ class SessionRepository(context: Context) {
                             durationSeconds = obj.optLong("durationSeconds", 0L),
                             voiceName = obj.optString("voiceName", "Marcus"),
                             personaTitle = obj.optString("personaTitle", "Senior Advisor"),
-                            messages = msgs
+                            messages = msgs,
+                            isSaved = obj.optBoolean("isSaved", false),
+                            savedAtMs = obj.optLong("savedAtMs", 0L),
+                            isCustomTitle = obj.optBoolean("isCustomTitle", false)
                         )
                     )
                 }
             }
+            SessionRecord.sortSavedFirst(parsed)
         } catch (_: Exception) {
             emptyList()
         }
@@ -93,6 +166,9 @@ class SessionRepository(context: Context) {
                     .put("durationSeconds", rec.durationSeconds)
                     .put("voiceName", rec.voiceName)
                     .put("personaTitle", rec.personaTitle)
+                    .put("isSaved", rec.isSaved)
+                    .put("savedAtMs", rec.savedAtMs)
+                    .put("isCustomTitle", rec.isCustomTitle)
                     .put("messages", msgArray)
             )
         }
@@ -102,6 +178,6 @@ class SessionRepository(context: Context) {
     companion object {
         private const val PREFS_NAME = "vesper_sessions_v1"
         private const val KEY_SESSIONS = "records"
-        private const val MAX_SESSIONS = 30
+        private const val MAX_SESSIONS = 50
     }
 }

@@ -1,9 +1,12 @@
 package com.example.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
@@ -15,6 +18,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -26,55 +30,84 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.core.sessions.SessionRecord
-import com.example.ui.theme.CallRed
 import com.example.ui.theme.CoolGrey
 import com.example.ui.theme.CrispWhite
 import com.example.ui.theme.CyanBlueBrush
 import com.example.ui.theme.CyanGlowBorder
+import com.example.ui.theme.DeleteRed
 import com.example.ui.theme.NavyBackground
 import com.example.ui.theme.NavyNavBar
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.SlateSurface
 import com.example.ui.theme.SlateSurfaceAlt
+import kotlinx.coroutines.launch
 
 /**
- * Slide-out Menu Drawer (Screen 4):
- * Slides smoothly from left (~80% screen width) over a dimmed dark backdrop.
- * Header: VESPER + close (✕). Full-width gradient + New Chat button. Recent history cards.
+ * Compact Slide-Out Menu Drawer (Screen 4):
+ * - Header: VESPER + close (✕)
+ * - Slim "+ New Chat" pill (41.dp height, 12.dp corner radius)
+ * - Collapsible "Recent" section with bulk-delete multi-select header
+ * - Saved-first chat list with inline Pin/Save, Rename, and Delete + Undo snackbar
  */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MenuDrawer(
     visible: Boolean,
@@ -83,9 +116,67 @@ fun MenuDrawer(
     onDismiss: () -> Unit,
     onNewChat: () -> Unit,
     onOpenSession: (SessionRecord) -> Unit,
-    onDeleteSession: (String) -> Unit
+    onToggleSaveSession: (String) -> Unit,
+    onRenameSession: (String, String) -> Unit,
+    onDeleteSession: (String) -> Unit,
+    onDeleteSessions: (Set<String>) -> Unit,
+    onUndoDeleteSessions: () -> Unit
 ) {
-    var pendingDelete by remember { mutableStateOf<SessionRecord?>(null) }
+    var recentExpanded by remember { mutableStateOf(true) }
+    var multiSelectMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var renameTarget by remember { mutableStateOf<SessionRecord?>(null) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    val context = LocalContext.current
+    val undoLabel = stringResource(R.string.action_undo)
+    val singleDeletedMsg = stringResource(R.string.chat_deleted_msg)
+
+    // Keep selection clean when drawer closes or sessions change
+    LaunchedEffect(visible) {
+        if (!visible) {
+            multiSelectMode = false
+            selectedIds = emptySet()
+            renameTarget = null
+        }
+    }
+
+    LaunchedEffect(sessions) {
+        val validIds = sessions.map { it.id }.toSet()
+        selectedIds = selectedIds.intersect(validIds)
+        if (sessions.isEmpty() && multiSelectMode) {
+            multiSelectMode = false
+        }
+    }
+
+    BackHandler(enabled = visible && multiSelectMode) {
+        multiSelectMode = false
+        selectedIds = emptySet()
+    }
+
+    val savedSessions = remember(sessions) { sessions.filter { it.isSaved } }
+    val unsavedSessions = remember(sessions) { sessions.filterNot { it.isSaved } }
+    val showSectionLabels = savedSessions.isNotEmpty() && unsavedSessions.isNotEmpty()
+
+    val showUndoSnackbar: (String) -> Unit = { message ->
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            val result = snackbarHostState.showSnackbar(
+                message = message,
+                actionLabel = undoLabel,
+                duration = SnackbarDuration.Short
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                onUndoDeleteSessions()
+            }
+        }
+    }
+
+    val bulkDeletedFormatter: (Int) -> String = { count ->
+        context.getString(R.string.chats_deleted_msg, count)
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         AnimatedVisibility(
@@ -115,193 +206,650 @@ fun MenuDrawer(
                 border = BorderStroke(1.dp, SlateBorder),
                 modifier = Modifier
                     .fillMaxHeight()
-                    .fillMaxWidth(0.80f)
+                    .fillMaxWidth(0.88f)
+                    .widthIn(max = 360.dp)
                     .testTag("menu_drawer")
             ) {
-                Column(
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .statusBarsPadding()
                         .navigationBarsPadding()
-                        .padding(horizontal = 20.dp, vertical = 14.dp)
                 ) {
-                    // Drawer header
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = stringResource(R.string.brand_wordmark),
-                            style = MaterialTheme.typography.titleLarge.copy(
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 2.2.sp
-                            ),
-                            color = CrispWhite
-                        )
-                        IconButton(
-                            onClick = onDismiss,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("close_menu_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = stringResource(R.string.cd_close),
-                                tint = CoolGrey
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Full-width cyan-to-blue gradient + New Chat button
-                    Box(
+                    Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(CyanBlueBrush)
-                            .clickable(onClick = onNewChat)
-                            .testTag("new_chat_button"),
-                        contentAlignment = Alignment.Center
+                            .fillMaxSize()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
                     ) {
+                        // Compact Drawer Header
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = null,
-                                tint = NavyBackground,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = stringResource(R.string.drawer_new_chat),
+                                text = stringResource(R.string.brand_wordmark),
                                 style = MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 2.0.sp,
+                                    fontSize = 18.sp
                                 ),
-                                color = NavyBackground
+                                color = CrispWhite
                             )
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier.testTag("close_menu_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = stringResource(R.string.cd_close),
+                                    tint = CoolGrey,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
-                    }
 
-                    Spacer(modifier = Modifier.height(22.dp))
-                    HorizontalDivider(thickness = 1.dp, color = SlateBorder)
-                    Spacer(modifier = Modifier.height(18.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
 
-                    Text(
-                        text = stringResource(R.string.drawer_recent),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = CoolGrey
-                    )
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    if (sessions.isEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = SlateSurface,
-                            border = BorderStroke(1.dp, SlateBorder),
-                            modifier = Modifier.fillMaxWidth()
+                        // Slim "+ New Chat" option (41.dp visual height, 48.dp interactive target)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .height(41.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(CyanBlueBrush)
+                                .clickable(onClick = onNewChat)
+                                .testTag("new_chat_button"),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = stringResource(R.string.drawer_empty_recent),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = CoolGrey,
-                                modifier = Modifier.padding(16.dp)
-                            )
-                        }
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxWidth().weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            items(sessions, key = { it.id }) { session ->
-                                val isActive = session.id == activeSessionId
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = if (isActive) SlateSurfaceAlt else SlateSurface,
-                                    border = BorderStroke(
-                                        width = 1.dp,
-                                        color = if (isActive) CyanGlowBorder else SlateBorder
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    tint = NavyBackground,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.drawer_new_chat),
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp
                                     ),
+                                    color = NavyBackground
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // Tappable "Recent" Header with Expand/Collapse & Bulk-Delete Toggle
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { recentExpanded = !recentExpanded }
+                                    .padding(horizontal = 4.dp, vertical = 6.dp)
+                                    .testTag("recent_section_toggle"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.History,
+                                    contentDescription = null,
+                                    tint = NeonCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.drawer_recent),
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp
+                                    ),
+                                    color = CrispWhite
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Icon(
+                                    imageVector = if (recentExpanded) {
+                                        Icons.Rounded.KeyboardArrowUp
+                                    } else {
+                                        Icons.Rounded.KeyboardArrowDown
+                                    },
+                                    contentDescription = stringResource(R.string.cd_toggle_recent),
+                                    tint = CoolGrey,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+
+                            if (sessions.isNotEmpty()) {
+                                IconButton(
+                                    onClick = {
+                                        if (!recentExpanded) recentExpanded = true
+                                        if (multiSelectMode) {
+                                            multiSelectMode = false
+                                            selectedIds = emptySet()
+                                        } else {
+                                            multiSelectMode = true
+                                            selectedIds = emptySet()
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("bulk_select_toggle_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.DeleteSweep,
+                                        contentDescription = stringResource(R.string.cd_bulk_select),
+                                        tint = if (multiSelectMode) NeonCyan else CoolGrey,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        // Multi-Select Action Bar
+                        AnimatedVisibility(
+                            visible = recentExpanded && multiSelectMode && sessions.isNotEmpty(),
+                            enter = expandVertically(tween(180)) + fadeIn(tween(150)),
+                            exit = shrinkVertically(tween(160)) + fadeOut(tween(120))
+                        ) {
+                            val allSelected = selectedIds.size == sessions.size && sessions.isNotEmpty()
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = SlateSurfaceAlt,
+                                border = BorderStroke(1.dp, SlateBorder),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .testTag("bulk_action_bar")
+                            ) {
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(16.dp))
-                                        .combinedClickable(
-                                            onClick = { onOpenSession(session) },
-                                            onLongClick = { pendingDelete = session }
-                                        )
-                                        .testTag("drawer_session_${session.id}")
+                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Column(
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    Text(
+                                        text = stringResource(R.string.drawer_selected_count, selectedIds.size),
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 12.sp
+                                        ),
+                                        color = NeonCyan,
+                                        maxLines = 1
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = session.title,
-                                            style = MaterialTheme.typography.titleMedium.copy(
-                                                fontWeight = FontWeight.Medium
+                                        TextButton(
+                                            onClick = {
+                                                selectedIds = if (allSelected) {
+                                                    emptySet()
+                                                } else {
+                                                    sessions.map { it.id }.toSet()
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                            modifier = Modifier.testTag("bulk_select_all_button")
+                                        ) {
+                                            Text(
+                                                text = stringResource(
+                                                    if (allSelected) R.string.drawer_deselect_all
+                                                    else R.string.drawer_select_all
+                                                ),
+                                                fontSize = 11.sp,
+                                                color = CrispWhite
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                val toDelete = selectedIds
+                                                if (toDelete.isNotEmpty()) {
+                                                    onDeleteSessions(toDelete)
+                                                    val msg = if (toDelete.size == 1) {
+                                                        singleDeletedMsg
+                                                    } else {
+                                                        bulkDeletedFormatter(toDelete.size)
+                                                    }
+                                                    multiSelectMode = false
+                                                    selectedIds = emptySet()
+                                                    showUndoSnackbar(msg)
+                                                }
+                                            },
+                                            enabled = selectedIds.isNotEmpty(),
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                            colors = ButtonDefaults.textButtonColors(
+                                                contentColor = DeleteRed,
+                                                disabledContentColor = DeleteRed.copy(alpha = 0.4f)
                                             ),
-                                            color = if (isActive) NeonCyan else CrispWhite,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            modifier = Modifier.testTag("bulk_delete_confirm_button")
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.action_delete),
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                multiSelectMode = false
+                                                selectedIds = emptySet()
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                            modifier = Modifier.testTag("bulk_cancel_button")
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.action_cancel),
+                                                fontSize = 11.sp,
+                                                color = CoolGrey
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Expandable Recent Chats List
+                        AnimatedVisibility(
+                            visible = recentExpanded,
+                            enter = expandVertically(tween(200)) + fadeIn(tween(180)),
+                            exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                        ) {
+                            if (sessions.isEmpty()) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = SlateSurface,
+                                    border = BorderStroke(1.dp, SlateBorder),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.drawer_empty_recent),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = CoolGrey,
+                                        modifier = Modifier.padding(14.dp)
+                                    )
+                                }
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(top = 2.dp, bottom = 68.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (showSectionLabels) {
+                                        item(key = "section_saved_label") {
+                                            DrawerSectionLabel(
+                                                text = stringResource(R.string.drawer_saved),
+                                                color = NeonCyan
+                                            )
+                                        }
+                                    }
+
+                                    items(savedSessions, key = { it.id }) { session ->
+                                        SlimChatRow(
+                                            session = session,
+                                            isActive = session.id == activeSessionId,
+                                            multiSelectMode = multiSelectMode,
+                                            isSelected = session.id in selectedIds,
+                                            onClick = {
+                                                if (multiSelectMode) {
+                                                    selectedIds = if (session.id in selectedIds) {
+                                                        selectedIds - session.id
+                                                    } else {
+                                                        selectedIds + session.id
+                                                    }
+                                                } else {
+                                                    onOpenSession(session)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                if (!multiSelectMode) {
+                                                    multiSelectMode = true
+                                                    selectedIds = setOf(session.id)
+                                                }
+                                            },
+                                            onToggleSave = { onToggleSaveSession(session.id) },
+                                            onRename = { renameTarget = session },
+                                            onDelete = {
+                                                onDeleteSession(session.id)
+                                                showUndoSnackbar(singleDeletedMsg)
+                                            }
                                         )
-                                        Text(
-                                            text = SessionRecord.formatRelativeDate(session.timestampMs),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = CoolGrey
+                                    }
+
+                                    if (showSectionLabels) {
+                                        item(key = "section_all_divider") {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(top = 4.dp, bottom = 2.dp)
+                                            ) {
+                                                HorizontalDivider(thickness = 1.dp, color = SlateBorder)
+                                                Spacer(modifier = Modifier.height(6.dp))
+                                                DrawerSectionLabel(
+                                                    text = stringResource(R.string.drawer_all),
+                                                    color = CoolGrey
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    items(unsavedSessions, key = { it.id }) { session ->
+                                        SlimChatRow(
+                                            session = session,
+                                            isActive = session.id == activeSessionId,
+                                            multiSelectMode = multiSelectMode,
+                                            isSelected = session.id in selectedIds,
+                                            onClick = {
+                                                if (multiSelectMode) {
+                                                    selectedIds = if (session.id in selectedIds) {
+                                                        selectedIds - session.id
+                                                    } else {
+                                                        selectedIds + session.id
+                                                    }
+                                                } else {
+                                                    onOpenSession(session)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                if (!multiSelectMode) {
+                                                    multiSelectMode = true
+                                                    selectedIds = setOf(session.id)
+                                                }
+                                            },
+                                            onToggleSave = { onToggleSaveSession(session.id) },
+                                            onRename = { renameTarget = session },
+                                            onDelete = {
+                                                onDeleteSession(session.id)
+                                                showUndoSnackbar(singleDeletedMsg)
+                                            }
                                         )
                                     }
                                 }
                             }
                         }
                     }
+
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) { data ->
+                        Snackbar(
+                            containerColor = SlateSurfaceAlt,
+                            contentColor = CrispWhite,
+                            actionColor = NeonCyan,
+                            shape = RoundedCornerShape(12.dp),
+                            snackbarData = data
+                        )
+                    }
                 }
             }
         }
     }
 
-    pendingDelete?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            containerColor = SlateSurface,
-            title = {
-                Text(
-                    text = stringResource(R.string.delete_session_title),
-                    color = CrispWhite
-                )
-            },
-            text = {
-                Text(
-                    text = stringResource(R.string.delete_session_body, target.title),
-                    color = CoolGrey
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onDeleteSession(target.id)
-                        pendingDelete = null
-                    },
-                    modifier = Modifier.testTag("confirm_delete_session_button")
-                ) {
-                    Text(
-                        text = stringResource(R.string.action_delete),
-                        color = CallRed
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
-                    Text(
-                        text = stringResource(R.string.action_cancel),
-                        color = CoolGrey
-                    )
-                }
+    renameTarget?.let { target ->
+        RenameChatDialog(
+            currentTitle = target.title,
+            onDismiss = { renameTarget = null },
+            onSave = { newTitle ->
+                onRenameSession(target.id, newTitle)
+                renameTarget = null
             }
         )
     }
+}
+
+@Composable
+private fun DrawerSectionLabel(
+    text: String,
+    color: Color
+) {
+    Text(
+        text = text.uppercase(),
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 10.sp,
+            letterSpacing = 1.0.sp
+        ),
+        color = color,
+        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SlimChatRow(
+    session: SessionRecord,
+    isActive: Boolean,
+    multiSelectMode: Boolean,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onToggleSave: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val borderColor = when {
+        multiSelectMode && isSelected -> CyanGlowBorder
+        isActive -> CyanGlowBorder
+        session.isSaved -> NeonCyan.copy(alpha = 0.28f)
+        else -> SlateBorder
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (isActive || isSelected) SlateSurfaceAlt else SlateSurface,
+        border = BorderStroke(width = 1.dp, color = borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
+            .testTag("drawer_session_${session.id}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(
+                    start = if (multiSelectMode) 2.dp else 12.dp,
+                    end = if (multiSelectMode) 12.dp else 0.dp,
+                    top = 2.dp,
+                    bottom = 2.dp
+                ),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (multiSelectMode) {
+                Checkbox(
+                    checked = isSelected,
+                    onCheckedChange = { onClick() },
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = NeonCyan,
+                        uncheckedColor = CoolGrey,
+                        checkmarkColor = NavyBackground
+                    ),
+                    modifier = Modifier.testTag("select_session_${session.id}")
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (session.isSaved) {
+                        Box(
+                            modifier = Modifier
+                                .size(5.dp)
+                                .clip(CircleShape)
+                                .background(NeonCyan)
+                        )
+                    }
+                    Text(
+                        text = session.title,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = if (isActive || session.isSaved) FontWeight.SemiBold else FontWeight.Medium,
+                            fontSize = 13.sp
+                        ),
+                        color = if (isActive) NeonCyan else CrispWhite,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = SessionRecord.formatDateTime(session.timestampMs),
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                    color = CoolGrey,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (!multiSelectMode) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    IconButton(
+                        onClick = onToggleSave,
+                        modifier = Modifier.testTag("save_session_${session.id}")
+                    ) {
+                        Icon(
+                            imageVector = if (session.isSaved) {
+                                Icons.Rounded.Bookmark
+                            } else {
+                                Icons.Outlined.BookmarkBorder
+                            },
+                            contentDescription = stringResource(R.string.cd_save_chat),
+                            tint = if (session.isSaved) NeonCyan else CoolGrey,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onRename,
+                        modifier = Modifier.testTag("rename_session_${session.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Edit,
+                            contentDescription = stringResource(R.string.cd_rename_chat),
+                            tint = CoolGrey.copy(alpha = 0.9f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.testTag("delete_session_${session.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Delete,
+                            contentDescription = stringResource(R.string.cd_delete_chat),
+                            tint = DeleteRed,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RenameChatDialog(
+    currentTitle: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var draftTitle by remember(currentTitle) { mutableStateOf(currentTitle) }
+    val canSave = draftTitle.trim().isNotEmpty()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SlateSurface,
+        title = {
+            Text(
+                text = stringResource(R.string.rename_chat_title),
+                color = CrispWhite,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+            )
+        },
+        text = {
+            OutlinedTextField(
+                value = draftTitle,
+                onValueChange = { draftTitle = it },
+                singleLine = true,
+                placeholder = {
+                    Text(
+                        text = stringResource(R.string.rename_chat_placeholder),
+                        color = CoolGrey
+                    )
+                },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = NeonCyan,
+                    unfocusedBorderColor = SlateBorder,
+                    focusedTextColor = CrispWhite,
+                    unfocusedTextColor = CrispWhite,
+                    cursorColor = NeonCyan,
+                    focusedContainerColor = NavyBackground,
+                    unfocusedContainerColor = NavyBackground
+                ),
+                shape = RoundedCornerShape(12.dp),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = { if (canSave) onSave(draftTitle.trim()) }
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("rename_chat_input")
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { if (canSave) onSave(draftTitle.trim()) },
+                enabled = canSave,
+                modifier = Modifier.testTag("rename_chat_save_button")
+            ) {
+                Text(
+                    text = stringResource(R.string.action_save),
+                    color = if (canSave) NeonCyan else CoolGrey.copy(alpha = 0.4f),
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("rename_chat_cancel_button")
+            ) {
+                Text(
+                    text = stringResource(R.string.action_cancel),
+                    color = CoolGrey
+                )
+            }
+        }
+    )
 }

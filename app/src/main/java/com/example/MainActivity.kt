@@ -250,7 +250,11 @@ private fun VesperApp(viewModel: VesperViewModel) {
             onDismiss = { viewModel.setMenuOpen(false) },
             onNewChat = viewModel::newChat,
             onOpenSession = viewModel::openSession,
-            onDeleteSession = viewModel::deleteSession
+            onToggleSaveSession = viewModel::toggleSaveSession,
+            onRenameSession = viewModel::renameSession,
+            onDeleteSession = viewModel::deleteSession,
+            onDeleteSessions = viewModel::deleteSessions,
+            onUndoDeleteSessions = viewModel::undoDeleteSessions
         )
     }
 }

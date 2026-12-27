@@ -19,12 +19,27 @@ data class SessionRecord(
     val durationSeconds: Long,
     val voiceName: String,
     val personaTitle: String,
-    val messages: List<SessionMessage>
+    val messages: List<SessionMessage>,
+    val isSaved: Boolean = false,
+    val savedAtMs: Long = 0L,
+    val isCustomTitle: Boolean = false
 ) {
     val subtitle: String
         get() = "${formatRelativeDate(timestampMs)} • ${formatDuration(durationSeconds)}"
 
     companion object {
+        /**
+         * Strict drawer ordering:
+         * 1. Saved chats (isSaved == true) always appear first, most recently saved first.
+         * 2. Unsaved chats appear directly below, newest first.
+         */
+        fun sortSavedFirst(list: List<SessionRecord>): List<SessionRecord> =
+            list.sortedWith(
+                compareByDescending<SessionRecord> { it.isSaved }
+                    .thenByDescending { if (it.isSaved) it.savedAtMs else 0L }
+                    .thenByDescending { it.timestampMs }
+            )
+
         fun formatRelativeDate(timestampMs: Long, nowMs: Long = System.currentTimeMillis()): String {
             val calNow = Calendar.getInstance().apply { timeInMillis = nowMs }
             val calTarget = Calendar.getInstance().apply { timeInMillis = timestampMs }
@@ -35,6 +50,12 @@ data class SessionRecord(
                 sameYear && dayDiff == 1 -> "Yesterday"
                 else -> SimpleDateFormat("MMM d", Locale.US).format(Date(timestampMs))
             }
+        }
+
+        fun formatDateTime(timestampMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+            val datePart = formatRelativeDate(timestampMs, nowMs)
+            val timePart = SimpleDateFormat("h:mm a", Locale.US).format(Date(timestampMs))
+            return "$datePart • $timePart"
         }
 
         fun formatDuration(durationSeconds: Long): String {

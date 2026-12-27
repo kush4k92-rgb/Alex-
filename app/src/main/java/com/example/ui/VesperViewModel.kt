@@ -131,6 +131,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     val cooldownSecondsByProvider: StateFlow<Map<String, Int>> = _cooldownSecondsByProvider.asStateFlow()
 
     private var lastDeletedProvider: Pair<SavedProviderProfile, String>? = null
+    private var lastDeletedSessions: List<SessionRecord> = emptyList()
     private var chatJob: Job? = null
     private var noticeDismissJob: Job? = null
     private var lastSentAttachment: ChatAttachment? = null
@@ -279,11 +280,40 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         _currentScreen.value = VesperScreen.Chat
     }
 
+    fun toggleSaveSession(sessionId: String) {
+        sessionRepository.toggleSaved(sessionId)
+    }
+
+    fun renameSession(sessionId: String, newTitle: String) {
+        sessionRepository.renameSession(sessionId, newTitle)
+    }
+
     fun deleteSession(sessionId: String) {
-        sessionRepository.deleteSession(sessionId)
+        val removed = sessionRepository.deleteSession(sessionId)
+        if (removed != null) {
+            lastDeletedSessions = listOf(removed)
+        }
         if (_activeSessionId.value == sessionId) {
             newChat()
         }
+    }
+
+    fun deleteSessions(sessionIds: Set<String>) {
+        if (sessionIds.isEmpty()) return
+        val removed = sessionRepository.deleteSessions(sessionIds)
+        if (removed.isNotEmpty()) {
+            lastDeletedSessions = removed
+        }
+        if (_activeSessionId.value in sessionIds) {
+            newChat()
+        }
+    }
+
+    fun undoDeleteSessions() {
+        val toRestore = lastDeletedSessions
+        if (toRestore.isEmpty()) return
+        lastDeletedSessions = emptyList()
+        sessionRepository.restoreSessions(toRestore)
     }
 
     fun retryLastMessage() {
@@ -850,10 +880,17 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         val startedMs = if (activeSessionStartedMs > 0L) activeSessionStartedMs else System.currentTimeMillis()
         val durationSec = ((System.currentTimeMillis() - startedMs) / 1000L).coerceAtLeast(1L)
 
+        val existing = sessionRepository.sessions.value.firstOrNull { it.id == sessionId }
+        val resolvedTitle = if (existing?.isCustomTitle == true) {
+            existing.title
+        } else {
+            SessionRecord.deriveTitle(firstUser, persona.title)
+        }
+
         sessionRepository.saveSession(
             SessionRecord(
                 id = sessionId,
-                title = SessionRecord.deriveTitle(firstUser, persona.title),
+                title = resolvedTitle,
                 timestampMs = startedMs,
                 durationSeconds = durationSec,
                 voiceName = voice.name,
@@ -864,7 +901,10 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                         text = it.text.trim(),
                         attachmentName = it.attachmentName
                     )
-                }
+                },
+                isSaved = existing?.isSaved ?: false,
+                savedAtMs = existing?.savedAtMs ?: 0L,
+                isCustomTitle = existing?.isCustomTitle ?: false
             )
         )
     }
