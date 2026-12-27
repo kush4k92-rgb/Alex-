@@ -22,10 +22,13 @@ import com.vesper.assistant.core.config.ProviderRouter
 import com.vesper.assistant.core.config.SavedProviderProfile
 import com.vesper.assistant.core.config.VoiceProvider
 import com.vesper.assistant.core.personas.PersonaManager
+import com.vesper.assistant.core.phone_control.DiagnosticsSnapshot
+import com.vesper.assistant.core.phone_control.HandoverRequest
+import com.vesper.assistant.core.phone_control.IntentGuard
 import com.vesper.assistant.core.phone_control.PendingConfirmation
 import com.vesper.assistant.core.phone_control.PermissionManager
 import com.vesper.assistant.core.phone_control.PermissionsSummary
-import com.vesper.assistant.core.phone_control.PhoneControlEngine
+import com.vesper.assistant.core.phone_control.PhoneControlOrchestrator
 import com.vesper.assistant.core.phone_control.VesperControlOverlayService
 import com.vesper.assistant.core.sessions.SessionMessage
 import com.vesper.assistant.core.sessions.SessionRecord
@@ -69,7 +72,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     val sessionRepository = SessionRepository(appContext)
     val providerRouter = ProviderRouter()
     private val chatEngine = ChatEngine()
-    val phoneControlEngine = PhoneControlEngine(appContext, chatEngine)
+    val phoneControlOrchestrator = PhoneControlOrchestrator.getInstance(appContext)
     val voiceController = VoiceSessionController(
         context = appContext,
         configRepository = configRepository,
@@ -145,6 +148,8 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     val showPermissionsShortcut: StateFlow<Boolean> = _showPermissionsShortcut.asStateFlow()
 
     val pendingConfirmation: StateFlow<PendingConfirmation?> = VesperControlOverlayService.inAppConfirmation
+    val pendingHandover: StateFlow<HandoverRequest?> = VesperControlOverlayService.inAppHandover
+    val diagnosticsSnapshot: StateFlow<DiagnosticsSnapshot> = phoneControlOrchestrator.diagnostics
 
     private var lastDeletedProvider: Pair<SavedProviderProfile, String>? = null
     private var lastDeletedSessions: List<SessionRecord> = emptyList()
@@ -159,6 +164,24 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                 endActiveVoiceSession()
             }
         }
+        voiceController.setToolCallHandler { req, respond ->
+            viewModelScope.launch {
+                val candidates = providerRouter.buildChatCandidates(config.value.savedProviders)
+                val result = phoneControlOrchestrator.executeToolCall(
+                    request = req,
+                    router = providerRouter,
+                    candidates = candidates,
+                    resolveApiKey = ::resolveProviderApiKey,
+                    onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) },
+                    onMediaPlaybackStarted = { voiceController.setMediaEchoGuardActive(true) }
+                )
+                _showPermissionsShortcut.value = result.needsPermissionsShortcut
+                if (!result.success || result.needsPermissionsShortcut) {
+                    showChatFailoverNotice(result.resultText.take(90))
+                }
+                respond(result)
+            }
+        }
         viewModelScope.launch {
             while (true) {
                 _cooldownSecondsByProvider.value = providerRouter.activeCooldownsSnapshot()
@@ -167,18 +190,27 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             voiceController.transcript.collect { entries ->
-                val lastFinalUser = entries.lastOrNull { it.role == TranscriptRole.USER && !it.isPartial }
-                    ?: return@collect
-                val text = lastFinalUser.text.trim()
-                if (text.length < 4 || text == lastHandledVoicePrompt) return@collect
+                val lastUser = entries.lastOrNull { it.role == TranscriptRole.USER } ?: return@collect
+                val text = lastUser.text.trim()
+                if (text.isEmpty()) return@collect
+
+                // Instant emergency stop even on partial live transcripts
+                if (IntentGuard.isEmergencyStop(text) && phoneControlOrchestrator.isRunning.value) {
+                    phoneControlOrchestrator.emergencyStop("Voice emergency stop: \"$text\"")
+                    showChatFailoverNotice("Stopped automation.")
+                    return@collect
+                }
+
+                if (lastUser.isPartial || text.length < 2 || text == lastHandledVoicePrompt) return@collect
                 lastHandledVoicePrompt = text
                 val candidates = providerRouter.buildChatCandidates(config.value.savedProviders)
-                val outcome = phoneControlEngine.tryHandleCommand(
+                val outcome = phoneControlOrchestrator.handleUtterance(
                     userPrompt = text,
                     router = providerRouter,
                     candidates = candidates,
                     resolveApiKey = ::resolveProviderApiKey,
-                    onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) }
+                    onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) },
+                    onMediaPlaybackStarted = { voiceController.setMediaEchoGuardActive(true) }
                 )
                 if (outcome.handled) {
                     _showPermissionsShortcut.value = outcome.needsPermissionsShortcut
@@ -191,10 +223,19 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshPermissions() {
         _permissionsSummary.value = PermissionManager.loadSummary(appContext)
+        phoneControlOrchestrator.refreshDiagnostics()
+    }
+
+    fun refreshDiagnostics() {
+        phoneControlOrchestrator.refreshDiagnostics()
     }
 
     fun resolveConfirmation(allowed: Boolean) {
         VesperControlOverlayService.resolvePendingConfirmation(allowed)
+    }
+
+    fun resolveHandover(resume: Boolean) {
+        VesperControlOverlayService.resolvePendingHandover(resume)
     }
 
     private fun resolveProviderApiKey(profile: SavedProviderProfile): String =
@@ -526,12 +567,13 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         chatJob?.cancel()
         if (attachment == null && text.isNotBlank()) {
             chatJob = viewModelScope.launch {
-                val controlOutcome = phoneControlEngine.tryHandleCommand(
+                val controlOutcome = phoneControlOrchestrator.handleUtterance(
                     userPrompt = text,
                     router = providerRouter,
-                    candidates = candidates,
+                    candidates = activeCandidates,
                     resolveApiKey = ::resolveProviderApiKey,
-                    onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) }
+                    onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) },
+                    onMediaPlaybackStarted = { voiceController.setMediaEchoGuardActive(true) }
                 )
                 if (controlOutcome.handled) {
                     _showPermissionsShortcut.value = controlOutcome.needsPermissionsShortcut
@@ -601,6 +643,18 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                             showChatFailoverNotice(ProviderRouter.failoverLabel(switchedProfile))
                             _cooldownSecondsByProvider.value = providerRouter.activeCooldownsSnapshot()
                         }
+                    },
+                    onToolCall = { req ->
+                        val res = phoneControlOrchestrator.executeToolCall(
+                            request = req,
+                            router = providerRouter,
+                            candidates = activeCandidates,
+                            resolveApiKey = ::resolveProviderApiKey,
+                            onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) },
+                            onMediaPlaybackStarted = { voiceController.setMediaEchoGuardActive(true) }
+                        )
+                        _showPermissionsShortcut.value = res.needsPermissionsShortcut
+                        res
                     }
                 ).collect { delta ->
                     buffer.append(delta)
@@ -1041,7 +1095,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         cancelChatStreaming()
-        phoneControlEngine.stopCurrentTask()
+        // Intentionally do NOT cancel PhoneControlOrchestrator here so active tasks survive Activity recreation.
         noticeDismissJob?.cancel()
         voiceController.release()
     }

@@ -5,6 +5,8 @@ import android.util.Base64
 import android.util.Log
 import com.vesper.assistant.core.config.ApiMode
 import com.vesper.assistant.core.config.VoiceProvider
+import com.vesper.assistant.core.phone_control.ToolCallRequest
+import com.vesper.assistant.core.phone_control.VesperToolRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -52,6 +54,8 @@ class GeminiLiveEngine(
     private val isAssistantSpeaking = AtomicBoolean(false)
     private val isMuted = AtomicBoolean(false)
     private val isAutomationPaused = AtomicBoolean(false)
+    private val isPhoneCallPaused = AtomicBoolean(false)
+    private val isMediaEchoGuard = AtomicBoolean(false)
     @Volatile private var outputVolume: Float = 1.0f
     @Volatile private var speechSpeed: Float = 1.0f
     private val bargeInFrames = AtomicInteger(0)
@@ -225,6 +229,7 @@ class GeminiLiveEngine(
                         put("prefixPaddingMs", 280)
                     })
                 })
+                put("tools", VesperToolRegistry.toGeminiToolsArray())
             })
         }
         ws.send(setupJson.toString())
@@ -257,6 +262,12 @@ class GeminiLiveEngine(
 
         if (root.has("goAway")) {
             scheduleReconnect()
+            return
+        }
+
+        // Native Gemini Live toolCall handling (keep WebSocket alive during execution)
+        root.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
+            handleGeminiToolCalls(calls)
             return
         }
 
@@ -306,6 +317,36 @@ class GeminiLiveEngine(
         }
     }
 
+    private fun handleGeminiToolCalls(calls: JSONArray) {
+        val cb = callbacks ?: return
+        for (i in 0 until calls.length()) {
+            val fn = calls.optJSONObject(i) ?: continue
+            val callId = fn.optString("id").ifBlank { "gemini_call_$i" }
+            val name = fn.optString("name").trim()
+            val argsJson = fn.optJSONObject("args")?.toString() ?: "{}"
+            if (name.isEmpty()) continue
+            cb.onToolCall(ToolCallRequest(callId = callId, name = name, argumentsJson = argsJson)) { res ->
+                val ws = webSocket ?: return@onToolCall
+                val responsePayload = JSONObject().put(
+                    "toolResponse",
+                    JSONObject().put(
+                        "functionResponses",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("id", res.callId)
+                                .put("name", res.name)
+                                .put("response", JSONObject().put("result", res.resultText))
+                        )
+                    )
+                )
+                try {
+                    ws.send(responsePayload.toString())
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     private fun startAudioPipelineIfNeeded() {
         if (audioPipeline != null) return
         val pipeline = AudioPipeline(
@@ -349,6 +390,8 @@ class GeminiLiveEngine(
             onOutputAmplitude = { rms -> callbacks?.onOutputAmplitude(rms) }
         )
         pipeline.setMuted(isMuted.get())
+        pipeline.setCallPaused(isPhoneCallPaused.get())
+        pipeline.setMediaEchoGuard(isMediaEchoGuard.get())
         pipeline.setOutputVolume(outputVolume)
         pipeline.setSpeechSpeed(speechSpeed)
         if (!pipeline.start()) {
@@ -381,9 +424,25 @@ class GeminiLiveEngine(
             isAssistantSpeaking.set(false)
             audioPipeline?.flushPlayback()
             callbacks?.onInputAmplitude(0f)
-        } else if (!isStopped.get() && isSetupComplete.get() && !isAssistantSpeaking.get()) {
+        } else if (!isStopped.get() && isSetupComplete.get() && !isAssistantSpeaking.get() && !isPhoneCallPaused.get()) {
             callbacks?.onStateChanged(VoiceCallState.Listening)
         }
+    }
+
+    override fun setPhoneCallPaused(paused: Boolean) {
+        isPhoneCallPaused.set(paused)
+        audioPipeline?.setCallPaused(paused)
+        if (paused) {
+            isAssistantSpeaking.set(false)
+            callbacks?.onInputAmplitude(0f)
+        } else if (!isStopped.get() && isSetupComplete.get() && !isAutomationPaused.get()) {
+            callbacks?.onStateChanged(VoiceCallState.Listening)
+        }
+    }
+
+    override fun setMediaEchoGuardActive(active: Boolean) {
+        isMediaEchoGuard.set(active)
+        audioPipeline?.setMediaEchoGuard(active)
     }
 
     override fun speakText(text: String) {

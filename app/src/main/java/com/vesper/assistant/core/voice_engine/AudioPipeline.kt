@@ -49,6 +49,8 @@ class AudioPipeline(
     private val playbackQueue = Channel<ByteArray>(capacity = 256)
 
     private val isMuted = AtomicBoolean(false)
+    private val isCallPaused = AtomicBoolean(false)
+    private val mediaEchoGuard = AtomicBoolean(false)
     private val isReleased = AtomicBoolean(false)
     private val playbackGeneration = AtomicInteger(0)
     private val trackLock = Any()
@@ -187,11 +189,15 @@ class AudioPipeline(
                     break
                 }
                 if (read > 0) {
-                    if (isMuted.get()) {
+                    if (isMuted.get() || isCallPaused.get()) {
                         onMicChunk(ByteArray(0), 0f)
                     } else {
                         val rms = computeNormalizedRms(buffer, read)
-                        onMicChunk(buffer.copyOf(read), rms)
+                        if (mediaEchoGuard.get() && audioManager?.isMusicActive == true && rms < MEDIA_ECHO_FLOOR_RMS) {
+                            onMicChunk(ByteArray(0), 0f)
+                        } else {
+                            onMicChunk(buffer.copyOf(read), rms)
+                        }
                     }
                 }
             }
@@ -257,6 +263,20 @@ class AudioPipeline(
 
     fun setMuted(muted: Boolean) {
         isMuted.set(muted)
+    }
+
+    fun setCallPaused(paused: Boolean) {
+        isCallPaused.set(paused)
+        if (paused) {
+            flushPlayback()
+            restoreAudioMode()
+        } else if (!isReleased.get()) {
+            configureCommunicationAudioMode()
+        }
+    }
+
+    fun setMediaEchoGuard(enabled: Boolean) {
+        mediaEchoGuard.set(enabled)
     }
 
     fun setOutputVolume(volume: Float) {
@@ -340,6 +360,7 @@ class AudioPipeline(
 
     companion object {
         private const val TAG = "AudioPipeline"
+        private const val MEDIA_ECHO_FLOOR_RMS = 0.085f
 
         fun computeNormalizedRms(pcm16: ByteArray, length: Int): Float {
             val sampleCount = length / 2

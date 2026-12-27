@@ -5,6 +5,8 @@ import android.util.Base64
 import android.util.Log
 import com.vesper.assistant.core.config.ApiMode
 import com.vesper.assistant.core.config.VoiceProvider
+import com.vesper.assistant.core.phone_control.ToolCallRequest
+import com.vesper.assistant.core.phone_control.VesperToolRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,6 +53,8 @@ class OpenAiRealtimeEngine(
     private val isAssistantSpeaking = AtomicBoolean(false)
     private val isMuted = AtomicBoolean(false)
     private val isAutomationPaused = AtomicBoolean(false)
+    private val isPhoneCallPaused = AtomicBoolean(false)
+    private val isMediaEchoGuard = AtomicBoolean(false)
     @Volatile private var outputVolume: Float = 1.0f
     @Volatile private var speechSpeed: Float = 1.0f
     private val reconnectAttempts = AtomicInteger(0)
@@ -188,6 +192,8 @@ class OpenAiRealtimeEngine(
             put("input_audio_transcription", JSONObject().put("model", "whisper-1"))
             put("turn_detection", turnDetection)
             put("temperature", 0.75)
+            put("tools", VesperToolRegistry.toOpenAiRealtimeToolsArray())
+            put("tool_choice", "auto")
         }
         ws.send(JSONObject().put("type", "session.update").put("session", sessionObj).toString())
     }
@@ -242,6 +248,30 @@ class OpenAiRealtimeEngine(
                 isAssistantSpeaking.set(false)
                 callbacks?.onStateChanged(VoiceCallState.Listening)
             }
+            "response.function_call_arguments.done" -> {
+                val callId = event.optString("call_id").ifBlank { "openai_call_${System.currentTimeMillis()}" }
+                val name = event.optString("name").trim()
+                val argsJson = event.optString("arguments").ifBlank { "{}" }
+                if (name.isNotEmpty()) {
+                    callbacks?.onToolCall(ToolCallRequest(callId = callId, name = name, argumentsJson = argsJson)) { res ->
+                        val activeWs = webSocket ?: return@onToolCall
+                        val outputEvent = JSONObject().apply {
+                            put("type", "conversation.item.create")
+                            put("item", JSONObject().apply {
+                                put("type", "function_call_output")
+                                put("call_id", res.callId)
+                                put("output", res.resultText)
+                            })
+                        }
+                        val nextResp = JSONObject().put("type", "response.create")
+                        try {
+                            activeWs.send(outputEvent.toString())
+                            activeWs.send(nextResp.toString())
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
             "error" -> {
                 val err = event.optJSONObject("error")
                 val code = err?.optString("code").orEmpty()
@@ -281,6 +311,8 @@ class OpenAiRealtimeEngine(
             onOutputAmplitude = { rms -> callbacks?.onOutputAmplitude(rms) }
         )
         pipeline.setMuted(isMuted.get())
+        pipeline.setCallPaused(isPhoneCallPaused.get())
+        pipeline.setMediaEchoGuard(isMediaEchoGuard.get())
         pipeline.setOutputVolume(outputVolume)
         pipeline.setSpeechSpeed(speechSpeed)
         if (!pipeline.start()) {
@@ -297,9 +329,25 @@ class OpenAiRealtimeEngine(
             isAssistantSpeaking.set(false)
             audioPipeline?.flushPlayback()
             callbacks?.onInputAmplitude(0f)
-        } else if (!isStopped.get() && isSessionReady.get() && !isAssistantSpeaking.get()) {
+        } else if (!isStopped.get() && isSessionReady.get() && !isAssistantSpeaking.get() && !isPhoneCallPaused.get()) {
             callbacks?.onStateChanged(VoiceCallState.Listening)
         }
+    }
+
+    override fun setPhoneCallPaused(paused: Boolean) {
+        isPhoneCallPaused.set(paused)
+        audioPipeline?.setCallPaused(paused)
+        if (paused) {
+            isAssistantSpeaking.set(false)
+            callbacks?.onInputAmplitude(0f)
+        } else if (!isStopped.get() && isSessionReady.get() && !isAutomationPaused.get()) {
+            callbacks?.onStateChanged(VoiceCallState.Listening)
+        }
+    }
+
+    override fun setMediaEchoGuardActive(active: Boolean) {
+        isMediaEchoGuard.set(active)
+        audioPipeline?.setMediaEchoGuard(active)
     }
 
     override fun speakText(text: String) {

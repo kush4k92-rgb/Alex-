@@ -1,26 +1,49 @@
 package com.vesper.assistant.ui.screens
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -28,22 +51,39 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vesper.assistant.R
+import com.vesper.assistant.core.phone_control.DiagnosticsSnapshot
+import com.vesper.assistant.core.phone_control.PermissionManager
 import com.vesper.assistant.core.phone_control.PermissionsSummary
+import com.vesper.assistant.ui.theme.CallRed
+import com.vesper.assistant.ui.theme.CoolGrey
 import com.vesper.assistant.ui.theme.CrispWhite
 import com.vesper.assistant.ui.theme.NavyBackground
+import com.vesper.assistant.ui.theme.NeonCyan
+import com.vesper.assistant.ui.theme.SlateBorder
+import com.vesper.assistant.ui.theme.SlateSurface
+import com.vesper.assistant.ui.theme.SlateSurfaceAlt
+import java.util.Locale
 
 /**
  * Custom App settings screen for Phone & App Control.
- * Modular layout designed so future capabilities (routines, app allowlist, floating orb settings)
- * plug cleanly below the Permissions card.
+ * Displays Permissions card plus a slim live Diagnostics card (service status,
+ * automation state, last 10 trace steps, exact error reason, and OEM Battery/AutoStart helper).
  */
 @Composable
 fun CustomAppScreen(
     permissionsSummary: PermissionsSummary,
+    diagnostics: DiagnosticsSnapshot = DiagnosticsSnapshot(),
+    onRefreshDiagnostics: () -> Unit = {},
     onOpenPermissions: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+
+    LaunchedEffect(Unit) {
+        onRefreshDiagnostics()
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -98,7 +138,282 @@ fun CustomAppScreen(
                 onClick = onOpenPermissions,
                 testTag = "custom_app_permissions_card"
             )
-            // Future modular sections (routines, app allowlist, floating orb settings) plug in below.
+
+            DiagnosticsCard(
+                diagnostics = diagnostics,
+                onOpenOemHelper = { openOemAutoStartHelper(context) }
+            )
         }
+    }
+}
+
+@Composable
+private fun DiagnosticsCard(
+    diagnostics: DiagnosticsSnapshot,
+    onOpenOemHelper: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = SlateSurface,
+        border = BorderStroke(1.dp, SlateBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("custom_app_diagnostics_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(SlateSurfaceAlt),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MonitorHeart,
+                        contentDescription = stringResource(R.string.diagnostics_title),
+                        tint = NeonCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.diagnostics_title),
+                        color = CrispWhite,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = stringResource(R.string.diagnostics_subtitle),
+                        color = CoolGrey,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = diagnostics.state.name,
+                    color = if (diagnostics.state.name == "IDLE") CoolGrey else NeonCyan,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            // Live status pills
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                DiagnosticStatusPill(
+                    label = stringResource(R.string.diagnostics_accessibility),
+                    active = diagnostics.accessibilityConnected,
+                    activeText = stringResource(R.string.diagnostics_connected),
+                    inactiveText = stringResource(R.string.diagnostics_disconnected),
+                    modifier = Modifier.weight(1f)
+                )
+                DiagnosticStatusPill(
+                    label = stringResource(R.string.diagnostics_overlay),
+                    active = diagnostics.overlayActive,
+                    activeText = stringResource(R.string.diagnostics_active),
+                    inactiveText = stringResource(R.string.diagnostics_off),
+                    modifier = Modifier.weight(1f)
+                )
+                DiagnosticStatusPill(
+                    label = stringResource(R.string.diagnostics_notifications),
+                    active = diagnostics.notificationsConnected,
+                    activeText = stringResource(R.string.diagnostics_connected),
+                    inactiveText = stringResource(R.string.diagnostics_off),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = SlateBorder)
+
+            // Last Task Trace (rolling last 10 steps + exact error reason)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = stringResource(R.string.diagnostics_trace_title),
+                    color = CrispWhite,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (!diagnostics.lastError.isNullOrBlank()) {
+                    Text(
+                        text = "Error: ${diagnostics.lastError}",
+                        color = CallRed,
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (diagnostics.lastTrace.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.diagnostics_trace_empty),
+                        color = CoolGrey,
+                        fontSize = 11.5.sp
+                    )
+                } else {
+                    diagnostics.lastTrace.takeLast(10).reversed().forEach { entry ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 5.dp)
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (entry.success) NeonCyan else CallRed)
+                            )
+                            Text(
+                                text = "S${entry.step} ${entry.action}: ${entry.detail}",
+                                color = if (entry.success) CoolGrey else CallRed,
+                                fontSize = 11.sp,
+                                lineHeight = 14.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = SlateBorder)
+
+            // OEM Battery & AutoStart helper link (min 48.dp touch target)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(SlateSurfaceAlt)
+                    .clickable(onClick = onOpenOemHelper)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("diagnostics_oem_helper_button"),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.BatterySaver,
+                    contentDescription = stringResource(R.string.diagnostics_oem_helper),
+                    tint = NeonCyan,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.diagnostics_oem_helper),
+                    color = CrispWhite,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = CoolGrey,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticStatusPill(
+    label: String,
+    active: Boolean,
+    activeText: String,
+    inactiveText: String,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(SlateSurfaceAlt)
+            .padding(horizontal = 8.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = label,
+            color = CoolGrey,
+            fontSize = 10.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(if (active) NeonCyan else CoolGrey)
+            )
+            Text(
+                text = if (active) activeText else inactiveText,
+                color = if (active) CrispWhite else CoolGrey,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+private fun openOemAutoStartHelper(context: Context) {
+    val manufacturer = Build.MANUFACTURER.orEmpty().lowercase(Locale.ROOT)
+    val oemIntents = when {
+        manufacturer.contains("xiaomi") || manufacturer.contains("redmi") || manufacturer.contains("poco") -> listOf(
+            Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+            Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.powercenter.PowerSettings"))
+        )
+        manufacturer.contains("vivo") || manufacturer.contains("iqoo") -> listOf(
+            Intent().setComponent(ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity")),
+            Intent().setComponent(ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"))
+        )
+        manufacturer.contains("oppo") || manufacturer.contains("oneplus") || manufacturer.contains("realme") -> listOf(
+            Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+            Intent().setComponent(ComponentName("com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity")),
+            Intent().setComponent(ComponentName("com.oneplus.security", "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity"))
+        )
+        manufacturer.contains("samsung") -> listOf(
+            Intent().setComponent(ComponentName("com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity")),
+            Intent().setComponent(ComponentName("com.samsung.android.sm", "com.samsung.android.sm.ui.battery.BatteryActivity"))
+        )
+        else -> emptyList()
+    }
+
+    for (intent in oemIntents) {
+        try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {
+        }
+    }
+
+    try {
+        context.startActivity(
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    } catch (_: Exception) {
+        PermissionManager.openAppInfo(context)
     }
 }

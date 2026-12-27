@@ -8,6 +8,10 @@ import com.vesper.assistant.core.chat_engine.ChatMessage
 import com.vesper.assistant.core.chat_engine.ChatRole
 import com.vesper.assistant.core.config.CustomApiProtocol
 import com.vesper.assistant.core.config.VoiceProvider
+import com.vesper.assistant.core.phone_control.ToolCallRequest
+import com.vesper.assistant.core.phone_control.ToolCallResult
+import com.vesper.assistant.core.phone_control.VesperToolRegistry
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +67,8 @@ class ThirdPartyVoiceEngine(
     private val isStopped = AtomicBoolean(true)
     private val isMuted = AtomicBoolean(false)
     private val isAutomationPaused = AtomicBoolean(false)
+    private val isPhoneCallPaused = AtomicBoolean(false)
+    private val isMediaEchoGuard = AtomicBoolean(false)
     private val isSpeaking = AtomicBoolean(false)
     private val isProcessingTurn = AtomicBoolean(false)
     private val bargeInFrames = AtomicInteger(0)
@@ -125,6 +131,8 @@ class ThirdPartyVoiceEngine(
         )
         pipeline.setOutputVolume(outputVolume)
         pipeline.setSpeechSpeed(speechSpeed)
+        pipeline.setCallPaused(isPhoneCallPaused.get())
+        pipeline.setMediaEchoGuard(isMediaEchoGuard.get())
         if (!pipeline.start()) {
             callbacks.onStateChanged(VoiceCallState.Error("Microphone unavailable. Check permission."))
             return
@@ -300,6 +308,15 @@ class ThirdPartyVoiceEngine(
                 val sentenceBuffer = StringBuilder()
                 val fullReply = StringBuilder()
 
+                val toolBridge: (suspend (ToolCallRequest) -> ToolCallResult)? = callbacks?.let { cb ->
+                    { req ->
+                        val deferred = CompletableDeferred<ToolCallResult>()
+                        cb.onToolCall(req) { res -> deferred.complete(res) }
+                        deferred.await()
+                    }
+                }
+                val enrichedInstruction = cfg.systemInstruction + "\n\n" + VesperToolRegistry.toCompactPromptFallback()
+
                 chatEngine.streamCustomReply(
                     baseUrl = cfg.customBaseUrl,
                     apiKey = cfg.apiKey,
@@ -307,8 +324,9 @@ class ThirdPartyVoiceEngine(
                     protocol = cfg.customProtocol,
                     customHeaders = cfg.customHeaders,
                     timeoutSeconds = cfg.timeoutSeconds,
-                    systemInstruction = cfg.systemInstruction,
-                    history = conversationHistory.toList()
+                    systemInstruction = enrichedInstruction,
+                    history = conversationHistory.toList(),
+                    onToolCall = toolBridge
                 ).collect { delta ->
                     if (!isActive || isStopped.get()) return@collect
                     fullReply.append(delta)
@@ -363,9 +381,25 @@ class ThirdPartyVoiceEngine(
         }
         if (paused) {
             callbacks?.onInputAmplitude(0f)
-        } else if (!isStopped.get() && !isSpeaking.get() && !isProcessingTurn.get()) {
+        } else if (!isStopped.get() && !isSpeaking.get() && !isProcessingTurn.get() && !isPhoneCallPaused.get()) {
             callbacks?.onStateChanged(VoiceCallState.Listening)
         }
+    }
+
+    override fun setPhoneCallPaused(paused: Boolean) {
+        isPhoneCallPaused.set(paused)
+        audioPipeline?.setCallPaused(paused)
+        if (paused) {
+            cancelActiveTurn()
+            callbacks?.onInputAmplitude(0f)
+        } else if (!isStopped.get() && !isAutomationPaused.get()) {
+            callbacks?.onStateChanged(VoiceCallState.Listening)
+        }
+    }
+
+    override fun setMediaEchoGuardActive(active: Boolean) {
+        isMediaEchoGuard.set(active)
+        audioPipeline?.setMediaEchoGuard(active)
     }
 
     override fun speakText(text: String) {

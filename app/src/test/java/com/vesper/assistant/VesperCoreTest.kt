@@ -8,23 +8,33 @@ import com.vesper.assistant.core.config.ProviderRouter
 import com.vesper.assistant.core.config.SavedProviderProfile
 import com.vesper.assistant.core.config.VoiceProvider
 import com.vesper.assistant.core.personas.PersonaManager
+import com.vesper.assistant.core.phone_control.AutomationState
 import com.vesper.assistant.core.phone_control.ConnectivityCommand
 import com.vesper.assistant.core.phone_control.ConnectivityTarget
+import com.vesper.assistant.core.phone_control.ContactCandidate
+import com.vesper.assistant.core.phone_control.IntentClassification
+import com.vesper.assistant.core.phone_control.IntentGuard
+import com.vesper.assistant.core.phone_control.PendingTaskState
+import com.vesper.assistant.core.phone_control.PendingTaskType
 import com.vesper.assistant.core.phone_control.PermissionCategory
 import com.vesper.assistant.core.phone_control.PermissionId
 import com.vesper.assistant.core.phone_control.PermissionItemState
 import com.vesper.assistant.core.phone_control.PermissionManager
 import com.vesper.assistant.core.phone_control.PhoneControlEngine
+import com.vesper.assistant.core.phone_control.PhoneControlOrchestrator
 import com.vesper.assistant.core.phone_control.PhoneControlTools
+import com.vesper.assistant.core.phone_control.VesperAccessibilityService
 import com.vesper.assistant.core.sessions.SessionRecord
 import com.vesper.assistant.core.voice_engine.AudioPipeline
 import com.vesper.assistant.core.voices.VoiceGender
 import com.vesper.assistant.core.voices.VoiceRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.net.SocketTimeoutException
 import java.util.TimeZone
 
@@ -415,5 +425,151 @@ class VesperCoreTest {
         assertEquals(2, summary.grantedCount)
         assertEquals(3, summary.totalCount)
         assertTrue(summary.needsRestrictedSettingsTip)
+    }
+
+    @Test
+    fun intentGuardBlocksNegationsQuestionsPastTenseAndFragments() {
+        assertEquals(IntentClassification.NEGATED, IntentGuard.classify("WhatsApp mat kholna"))
+        assertEquals(IntentClassification.NEGATED, IntentGuard.classify("Don't open YouTube"))
+        assertEquals(IntentClassification.QUESTION, IntentGuard.classify("kya tum YouTube chala sakte ho?"))
+        assertEquals(IntentClassification.QUESTION, IntentGuard.classify("Can you call Mom?"))
+        assertEquals(IntentClassification.PAST_TENSE, IntentGuard.classify("maine kal WhatsApp khola tha"))
+        assertEquals(IntentClassification.PAST_TENSE, IntentGuard.classify("I already opened Settings"))
+        assertEquals(IntentClassification.FRAGMENT, IntentGuard.classify("hello"))
+
+        assertEquals(IntentClassification.EMERGENCY_STOP, IntentGuard.classify("Ruk jao"))
+        assertEquals(IntentClassification.EMERGENCY_STOP, IntentGuard.classify("stop"))
+        assertTrue(IntentGuard.isEmergencyStop("band karo"))
+        assertTrue(IntentGuard.isEmergencyStop("cancel task"))
+
+        assertEquals(IntentClassification.ACTIONABLE, IntentGuard.classify("Play Store open karo"))
+        assertEquals(IntentClassification.ACTIONABLE, IntentGuard.classify("WhatsApp par Vinay ko hello bhejo"))
+        assertEquals(IntentClassification.ACTIONABLE, IntentGuard.classify("mute"))
+        assertTrue(IntentGuard.isSafeToExecuteShortcut("Open YouTube and search music"))
+        assertFalse(IntentGuard.isSafeToExecuteShortcut("WhatsApp mat kholna"))
+    }
+
+    @Test
+    fun orchestratorSingleFlightGateAndDisambiguationTtlAndOrdinalsWork() {
+        val gate = PhoneControlOrchestrator.Companion.SingleFlightGate()
+        assertEquals(AutomationState.IDLE, gate.state)
+        assertTrue(gate.tryEnter(AutomationState.RUNNING))
+        assertEquals(AutomationState.RUNNING, gate.state)
+        assertFalse("Concurrent task entry must be rejected", gate.tryEnter(AutomationState.RUNNING))
+        gate.release()
+        assertEquals(AutomationState.IDLE, gate.state)
+        assertTrue(gate.tryEnter(AutomationState.AWAITING_CONFIRMATION))
+        gate.release()
+
+        val candidates = listOf(
+            ContactCandidate("Rahul Sharma", "+919876541111"),
+            ContactCandidate("Rahul Verma", "+919876542222"),
+            ContactCandidate("Rahul Patel", "+919876543333")
+        )
+        val createdAt = 1_000_000L
+        val pending = PendingTaskState(
+            taskType = PendingTaskType.CALL,
+            query = "call rahul",
+            candidates = candidates,
+            createdAtMs = createdAt,
+            ttlMs = PendingTaskState.DEFAULT_TTL_MS
+        )
+
+        assertEquals(candidates[0], PhoneControlOrchestrator.resolveDisambiguationChoice(pending, "1", createdAt + 5_000L))
+        assertEquals(candidates[0], PhoneControlOrchestrator.resolveDisambiguationChoice(pending, "pehla", createdAt + 5_000L))
+        assertEquals(candidates[1], PhoneControlOrchestrator.resolveDisambiguationChoice(pending, "second", createdAt + 5_000L))
+        assertEquals(candidates[1], PhoneControlOrchestrator.resolveDisambiguationChoice(pending, "dusra", createdAt + 5_000L))
+        assertEquals(candidates[2], PhoneControlOrchestrator.resolveDisambiguationChoice(pending, "teesra", createdAt + 5_000L))
+        assertEquals(candidates[1], PhoneControlOrchestrator.resolveDisambiguationChoice(pending, "Verma", createdAt + 5_000L))
+        assertEquals(candidates[2], PhoneControlOrchestrator.resolveDisambiguationChoice(pending, "3333", createdAt + 5_000L))
+
+        // Expired after 60s TTL
+        assertNull(PhoneControlOrchestrator.resolveDisambiguationChoice(pending, "1", createdAt + 60_001L))
+    }
+
+    @Test
+    fun accessibilityHelpersFilterWindowsThrottleScreenshotsAndNormalizeCoords() {
+        assertFalse(VesperAccessibilityService.shouldAcceptWindowPackage("com.vesper.assistant", "com.vesper.assistant"))
+        assertFalse(VesperAccessibilityService.shouldAcceptWindowPackage("", "com.vesper.assistant"))
+        assertFalse(VesperAccessibilityService.shouldAcceptWindowPackage("   ", "com.vesper.assistant"))
+        assertTrue(VesperAccessibilityService.shouldAcceptWindowPackage("com.whatsapp", "com.vesper.assistant"))
+
+        assertTrue(VesperAccessibilityService.shouldThrottleScreenshot(nowMs = 2_000L, lastCaptureMs = 1_000L))
+        assertFalse(VesperAccessibilityService.shouldThrottleScreenshot(nowMs = 2_150L, lastCaptureMs = 1_000L))
+
+        val (px, py) = VesperAccessibilityService.normToPx(500, 250, 1080, 2400)
+        assertEquals(540, px)
+        assertEquals(600, py)
+        val (nx, ny) = VesperAccessibilityService.pxToNorm(540, 600, 1080, 2400)
+        assertEquals(500, nx)
+        assertEquals(250, ny)
+    }
+
+    @Test
+    fun phoneControlToolsSupportsHinglishAliasesAndPhoneticContactRanking() {
+        val apps = listOf(
+            PhoneControlTools.AppCandidate("WhatsApp", "com.whatsapp"),
+            PhoneControlTools.AppCandidate("YouTube", "com.google.android.youtube"),
+            PhoneControlTools.AppCandidate("Google Play Store", "com.android.vending"),
+            PhoneControlTools.AppCandidate("Settings", "com.android.settings")
+        )
+        assertEquals("com.whatsapp", PhoneControlTools.matchAppCandidate("watsap", apps)?.packageName)
+        assertEquals("com.android.vending", PhoneControlTools.matchAppCandidate("play store", apps)?.packageName)
+        assertEquals("com.android.settings", PhoneControlTools.matchAppCandidate("setting", apps)?.packageName)
+
+        assertEquals(
+            PhoneControlTools.normalizePhonetic("Vikas"),
+            PhoneControlTools.normalizePhonetic("Wikas")
+        )
+        assertEquals(
+            PhoneControlTools.normalizePhonetic("Phool"),
+            PhoneControlTools.normalizePhonetic("Ful")
+        )
+        val contacts = listOf(
+            ContactCandidate("Amit Kumar", "9000000001"),
+            ContactCandidate("Priya Sharma", "9000000002"),
+            ContactCandidate("Priyanka Verma", "9000000003")
+        )
+        val ranked = PhoneControlTools.rankContacts("priya", contacts)
+        assertNotNull(ranked.firstOrNull())
+        assertEquals("Priya Sharma", ranked.first().displayName)
+    }
+
+    @Test
+    fun personaManagerEnforcesLiveDeviceControlAuthority() {
+        val prompt = PersonaManager.buildSystemInstruction(
+            persona = PersonaManager.findById("business_coach"),
+            voice = VoiceRegistry.findById("marcus"),
+            isVoiceMode = true,
+            nowMs = 1_766_796_823_000L,
+            timeZone = TimeZone.getTimeZone("Asia/Kolkata")
+        )
+        assertTrue(prompt.contains("DEVICE & APP CONTROL AUTHORITY"))
+        assertTrue(prompt.contains("open_app"))
+        assertTrue(prompt.contains("automate_app_task"))
+        assertTrue(prompt.lowercase().contains("never say you are just an ai"))
+    }
+
+    @Test
+    fun proguardRulesKeepReleaseCriticalClasses() {
+        val candidates = listOf(
+            File("proguard-rules.pro"),
+            File("app/proguard-rules.pro")
+        )
+        val file = candidates.firstOrNull { it.exists() }
+        assertNotNull("Expected proguard-rules.pro to exist", file)
+        val content = file!!.readText()
+        listOf(
+            "VesperAccessibilityService",
+            "VesperControlOverlayService",
+            "VesperVoiceForegroundService",
+            "SavedProviderProfile",
+            "SessionRecord",
+            "PlannedStepAction",
+            "ToolCallRequest",
+            "PendingTaskState"
+        ).forEach { token ->
+            assertTrue("Missing keep rule referencing $token", content.contains(token))
+        }
     }
 }

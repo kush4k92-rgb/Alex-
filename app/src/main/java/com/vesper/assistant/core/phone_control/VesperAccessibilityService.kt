@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
@@ -12,8 +13,10 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,18 +25,70 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
+import kotlin.math.roundToInt
+
+data class IndexedUiNode(
+    val index: Int,
+    val role: String,
+    val text: String,
+    val desc: String,
+    val shortId: String,
+    val clickable: Boolean,
+    val editable: Boolean,
+    val scrollable: Boolean,
+    val checkable: Boolean,
+    val checked: Boolean,
+    val normX: Int,
+    val normY: Int,
+    val bounds: Rect,
+    val nodeRef: AccessibilityNodeInfo
+)
+
+data class ScreenPerception(
+    val packageName: String,
+    val indexedNodes: List<IndexedUiNode>,
+    val compactText: String,
+    val jsonSnapshot: String,
+    val isSparseOrWebView: Boolean,
+    val isKeyboardVisible: Boolean,
+    val keyboardTopNormY: Int
+)
+
+sealed interface ScreenCaptureResult {
+    data class Success(val base64Jpeg: String) : ScreenCaptureResult
+    data object SecureScreenBlocked : ScreenCaptureResult
+    data object Throttled : ScreenCaptureResult
+    data class Unavailable(val reason: String) : ScreenCaptureResult
+}
 
 /**
- * Core Accessibility Service enabling VESPER to read interactive screen trees,
- * capture vision fallback screenshots on Android 11+, and execute human-like taps,
- * gestures, scrolling, typing with IME Enter/search submit, and global navigation.
+ * Hardened Accessibility Service for VESPER:
+ * - Anti-self-interference window filter ignoring VESPER's own overlay & soft keyboard.
+ * - Keyboard visibility & top-Y tracking so gestures never mis-tap soft keyboard keys.
+ * - Event-driven UI settle waiting (`TYPE_WINDOW_STATE_CHANGED` / `TYPE_WINDOW_CONTENT_CHANGED`).
+ * - Viewport-only indexed node tree with normalized 0..1000 coordinates via WindowMetrics.
+ * - Full human gesture suite + 3-tier text input (setText -> clipboard paste w/ restore -> IME enter).
+ * - Rate-limited Android 11+ screenshot vision fallback (1150ms cooldown) with FLAG_SECURE detection.
  */
 class VesperAccessibilityService : AccessibilityService() {
 
     enum class ScrollDirection { UP, DOWN, LEFT, RIGHT }
 
-    enum class GlobalKey { BACK, HOME, RECENTS, NOTIFICATIONS, QUICK_SETTINGS }
+    enum class GlobalKey {
+        BACK, HOME, RECENTS, NOTIFICATIONS, QUICK_SETTINGS, LOCK_SCREEN, TAKE_SCREENSHOT
+    }
+
+    private val lastWindowStateChangeMs = AtomicLong(0L)
+    private val lastContentChangeMs = AtomicLong(0L)
+    private val lastScreenshotMs = AtomicLong(0L)
+
+    @Volatile
+    private var lastIndexedNodes: List<IndexedUiNode> = emptyList()
+
+    @Volatile
+    private var keyboardTopY: Int = Int.MAX_VALUE
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -42,9 +97,25 @@ class VesperAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString()
-        if (!pkg.isNullOrBlank()) {
+        if (event == null) return
+        val now = System.currentTimeMillis()
+        val pkg = event.packageName?.toString()
+        if (!pkg.isNullOrBlank() && pkg != packageName) {
             _currentPackageName.value = pkg
+        }
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                lastWindowStateChangeMs.set(now)
+                lastContentChangeMs.set(now)
+                refreshKeyboardState()
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                lastContentChangeMs.set(now)
+            }
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                refreshKeyboardState()
+            }
         }
     }
 
@@ -52,59 +123,234 @@ class VesperAccessibilityService : AccessibilityService() {
         // No continuous background speech/actions to interrupt here.
     }
 
-    override fun onUnbind(intent: android.content.Intent?): Boolean {
+    override fun onUnbind(intent: Intent?): Boolean {
         _isConnected.value = false
+        _isKeyboardVisible.value = false
+        lastIndexedNodes = emptyList()
         if (instance === this) instance = null
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         _isConnected.value = false
+        _isKeyboardVisible.value = false
+        lastIndexedNodes = emptyList()
         if (instance === this) instance = null
         super.onDestroy()
     }
 
     /**
-     * Extracts a compact JSON list of visible interactive UI nodes for the active foreground window.
+     * Launches an Activity Intent from the privileged AccessibilityService context so Android 10+
+     * background activity launch (BAL) restrictions do not block app switching.
      */
-    fun dumpScreenTree(maxNodes: Int = MAX_TREE_NODES): String {
-        val root = rootInActiveWindow ?: return JSONObject()
-            .put("package", _currentPackageName.value)
-            .put("nodeCount", 0)
-            .put("nodes", JSONArray())
-            .toString()
+    fun launchIntentFromService(intent: Intent): Boolean {
+        return try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 
+    fun getScreenBounds(): Rect {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+            val b = wm.currentWindowMetrics.bounds
+            if (b.width() > 0 && b.height() > 0) b else Rect(0, 0, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+        } else {
+            val dm = resources.displayMetrics
+            Rect(0, 0, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1))
+        }
+    }
+
+    private fun refreshKeyboardState() {
+        val windowList = try { windows } catch (_: Exception) { emptyList() }
+        val imeWindow = windowList.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        if (imeWindow != null) {
+            val rect = Rect()
+            imeWindow.getBoundsInScreen(rect)
+            val screenH = getScreenBounds().height()
+            val visible = rect.height() > (screenH * 0.12f) && rect.top < screenH
+            _isKeyboardVisible.value = visible
+            keyboardTopY = if (visible) rect.top else Int.MAX_VALUE
+        } else {
+            _isKeyboardVisible.value = false
+            keyboardTopY = Int.MAX_VALUE
+        }
+    }
+
+    /**
+     * Selects the topmost TYPE_APPLICATION window whose packageName != VESPER's own packageName,
+     * ignoring overlays, status/nav bars, and the soft keyboard.
+     */
+    fun resolveTargetAppRoot(): AccessibilityNodeInfo? {
+        val windowList = try { windows } catch (_: Exception) { emptyList() }
+        val appCandidates = windowList
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { it.layer }
+
+        for (win in appCandidates) {
+            val root = try { win.root } catch (_: Exception) { null } ?: continue
+            val pkg = root.packageName?.toString().orEmpty()
+            if (shouldAcceptWindowPackage(pkg, packageName)) {
+                return root
+            }
+        }
+
+        val fallback = try { rootInActiveWindow } catch (_: Exception) { null }
+        return if (fallback != null && shouldAcceptWindowPackage(fallback.packageName?.toString().orEmpty(), packageName)) {
+            fallback
+        } else {
+            fallback
+        }
+    }
+
+    /**
+     * Waits dynamically until the target app enters foreground and UI content stops churning.
+     */
+    suspend fun waitForUiSettle(
+        targetPackage: String? = null,
+        minWaitMs: Long = 450L,
+        maxWaitMs: Long = 4500L
+    ) {
+        val startMs = System.currentTimeMillis()
+        delay(minWaitMs.coerceAtLeast(150L))
+        val target = targetPackage?.trim()?.lowercase().orEmpty()
+
+        while (System.currentTimeMillis() - startMs < maxWaitMs) {
+            val currentPkg = (resolveTargetAppRoot()?.packageName?.toString() ?: _currentPackageName.value).lowercase()
+            val pkgMatches = target.isEmpty() || currentPkg.contains(target)
+            val quietForMs = System.currentTimeMillis() - maxOf(lastWindowStateChangeMs.get(), lastContentChangeMs.get())
+            if (pkgMatches && quietForMs >= 320L) {
+                return
+            }
+            delay(180L)
+        }
+    }
+
+    /**
+     * Extracts a pruned, viewport-only indexed node list of the topmost target app window.
+     */
+    fun perceiveScreen(maxNodes: Int = MAX_TREE_NODES): ScreenPerception {
+        refreshKeyboardState()
+        val screenBounds = getScreenBounds()
+        val screenW = screenBounds.width().coerceAtLeast(1)
+        val screenH = screenBounds.height().coerceAtLeast(1)
+        val root = resolveTargetAppRoot()
+            ?: return ScreenPerception(
+                packageName = _currentPackageName.value,
+                indexedNodes = emptyList(),
+                compactText = "(no accessible app window)",
+                jsonSnapshot = JSONObject()
+                    .put("package", _currentPackageName.value)
+                    .put("nodeCount", 0)
+                    .put("nodes", JSONArray())
+                    .toString(),
+                isSparseOrWebView = true,
+                isKeyboardVisible = _isKeyboardVisible.value,
+                keyboardTopNormY = pxToNorm(0, keyboardTopY.coerceAtMost(screenH), screenW, screenH).second
+            )
+
+        val pkg = root.packageName?.toString().orEmpty().ifBlank { _currentPackageName.value }
+        val nodes = mutableListOf<IndexedUiNode>()
         val nodesJson = JSONArray()
-        val rect = Rect()
+        val compactBuilder = StringBuilder()
+        var sawWebView = false
+        var clickableCount = 0
+        var unlabeledClickableCount = 0
+
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
+        var visited = 0
 
-        while (queue.isNotEmpty() && nodesJson.length() < maxNodes) {
+        while (queue.isNotEmpty() && nodes.size < maxNodes && visited < MAX_VISIT_NODES) {
             val node = queue.removeFirst()
-            val text = node.text?.toString()?.trim().orEmpty()
-            val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            val resId = node.viewIdResourceName?.substringAfterLast("/")?.trim().orEmpty()
-            val clickable = node.isClickable || node.isCheckable
-            val editable = node.isEditable
-            val scrollable = node.isScrollable
+            visited++
 
-            val isInteresting = node.isVisibleToUser &&
-                (clickable || editable || scrollable || text.isNotEmpty() || desc.isNotEmpty())
+            val className = node.className?.toString().orEmpty()
+            if (className.contains("WebView", ignoreCase = true)) {
+                sawWebView = true
+            }
 
-            if (isInteresting) {
+            if (node.isVisibleToUser) {
+                val rect = Rect()
                 node.getBoundsInScreen(rect)
-                if (rect.width() > 4 && rect.height() > 4) {
+                val onScreen = rect.width() > 6 && rect.height() > 6 &&
+                    rect.right > screenBounds.left && rect.left < screenBounds.right &&
+                    rect.bottom > screenBounds.top && rect.top < screenBounds.bottom
+
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val shortId = node.viewIdResourceName?.substringAfterLast("/")?.trim().orEmpty()
+                val clickable = node.isClickable
+                val editable = node.isEditable
+                val scrollable = node.isScrollable
+                val checkable = node.isCheckable
+
+                // Drop redundant empty wrapper layouts (containers with no label/action)
+                val isMeaningful = clickable || editable || scrollable || checkable || text.isNotEmpty() || desc.isNotEmpty()
+                if (onScreen && isMeaningful) {
+                    val idx = nodes.size
+                    val role = className.substringAfterLast(".").ifBlank { "View" }
+                    val (normX, normY) = pxToNorm(rect.centerX(), rect.centerY(), screenW, screenH)
+
+                    if (clickable) {
+                        clickableCount++
+                        if (text.isEmpty() && desc.isEmpty()) unlabeledClickableCount++
+                    }
+
+                    val indexed = IndexedUiNode(
+                        index = idx,
+                        role = role,
+                        text = text.take(80),
+                        desc = desc.take(60),
+                        shortId = shortId.take(40),
+                        clickable = clickable,
+                        editable = editable,
+                        scrollable = scrollable,
+                        checkable = checkable,
+                        checked = node.isChecked,
+                        normX = normX,
+                        normY = normY,
+                        bounds = rect,
+                        nodeRef = node
+                    )
+                    nodes += indexed
+
+                    val flags = buildList {
+                        if (clickable) add("click")
+                        if (editable) add("edit")
+                        if (scrollable) add("scroll")
+                        if (checkable) add(if (node.isChecked) "check:on" else "check:off")
+                    }.joinToString("/")
+
+                    val label = when {
+                        text.isNotEmpty() && desc.isNotEmpty() && text != desc -> "$text ($desc)"
+                        text.isNotEmpty() -> text
+                        desc.isNotEmpty() -> desc
+                        else -> ""
+                    }
+                    compactBuilder
+                        .append('[').append(idx).append("] ")
+                        .append(role)
+                        .append(" | ").append(label.ifEmpty { "-" })
+                        .append(" | ").append(shortId.ifEmpty { "-" })
+                        .append(" | ").append(flags.ifEmpty { "-" })
+                        .append(" | (").append(normX).append(',').append(normY).append(")\n")
+
                     val obj = JSONObject()
+                        .put("idx", idx)
+                        .put("cls", role)
+                        .put("x", normX)
+                        .put("y", normY)
                     if (text.isNotEmpty()) obj.put("text", text.take(80))
                     if (desc.isNotEmpty() && desc != text) obj.put("desc", desc.take(60))
-                    if (resId.isNotEmpty()) obj.put("id", resId.take(40))
-                    val shortClass = node.className?.toString()?.substringAfterLast(".").orEmpty()
-                    if (shortClass.isNotEmpty()) obj.put("cls", shortClass)
+                    if (shortId.isNotEmpty()) obj.put("id", shortId.take(40))
                     if (clickable) obj.put("click", true)
                     if (editable) obj.put("edit", true)
                     if (scrollable) obj.put("scroll", true)
-                    obj.put("x", rect.centerX())
-                    obj.put("y", rect.centerY())
+                    if (checkable) obj.put("check", true)
                     nodesJson.put(obj)
                 }
             }
@@ -114,19 +360,45 @@ class VesperAccessibilityService : AccessibilityService() {
             }
         }
 
-        return JSONObject()
-            .put("package", root.packageName?.toString() ?: _currentPackageName.value)
-            .put("nodeCount", nodesJson.length())
-            .put("nodes", nodesJson)
-            .toString()
+        lastIndexedNodes = nodes
+        val isSparse = nodes.size < 5 || sawWebView ||
+            (clickableCount > 0 && unlabeledClickableCount * 4 >= clickableCount * 3)
+        val kbNormY = if (_isKeyboardVisible.value) {
+            pxToNorm(0, keyboardTopY.coerceAtMost(screenH), screenW, screenH).second
+        } else 1000
+
+        return ScreenPerception(
+            packageName = pkg,
+            indexedNodes = nodes,
+            compactText = compactBuilder.toString().trim(),
+            jsonSnapshot = JSONObject()
+                .put("package", pkg)
+                .put("nodeCount", nodesJson.length())
+                .put("keyboardVisible", _isKeyboardVisible.value)
+                .put("nodes", nodesJson)
+                .toString(),
+            isSparseOrWebView = isSparse,
+            isKeyboardVisible = _isKeyboardVisible.value,
+            keyboardTopNormY = kbNormY
+        )
     }
 
+    fun dumpScreenTree(maxNodes: Int = MAX_TREE_NODES): String = perceiveScreen(maxNodes).jsonSnapshot
+
     /**
-     * Captures a compressed JPEG screenshot on Android 11+ (API 30+) for multimodal fallback
-     * when the accessibility tree is sparse, unlabeled, or stuck.
+     * Rate-limited Android 11+ screenshot capture enforcing a strict 1150ms minimum cooldown
+     * and returning [ScreenCaptureResult.SecureScreenBlocked] on FLAG_SECURE windows.
      */
-    suspend fun captureScreenBase64(maxWidth: Int = 720, quality: Int = 60): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+    suspend fun captureScreenResult(maxWidth: Int = 720, quality: Int = 65): ScreenCaptureResult {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return ScreenCaptureResult.Unavailable("Screenshot API requires Android 11+.")
+        }
+        val now = System.currentTimeMillis()
+        if (shouldThrottleScreenshot(now, lastScreenshotMs.get(), SCREENSHOT_COOLDOWN_MS)) {
+            return ScreenCaptureResult.Throttled
+        }
+        lastScreenshotMs.set(now)
+
         return suspendCancellableCoroutine { cont ->
             try {
                 takeScreenshot(
@@ -135,19 +407,36 @@ class VesperAccessibilityService : AccessibilityService() {
                     object : TakeScreenshotCallback {
                         override fun onSuccess(screenshot: ScreenshotResult) {
                             val encoded = encodeScreenshotResult(screenshot, maxWidth, quality)
-                            if (cont.isActive) cont.resume(encoded)
+                            if (cont.isActive) {
+                                if (encoded != null) cont.resume(ScreenCaptureResult.Success(encoded))
+                                else cont.resume(ScreenCaptureResult.Unavailable("Failed to encode screenshot."))
+                            }
                         }
 
                         override fun onFailure(errorCode: Int) {
-                            if (cont.isActive) cont.resume(null)
+                            if (!cont.isActive) return
+                            // ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT = 3
+                            // ERROR_TAKE_SCREENSHOT_SECURE_WINDOW = 6 (API 34+)
+                            val result = when (errorCode) {
+                                3 -> ScreenCaptureResult.Throttled
+                                6 -> ScreenCaptureResult.SecureScreenBlocked
+                                ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> ScreenCaptureResult.Unavailable("Internal screenshot error.")
+                                else -> ScreenCaptureResult.Unavailable("Screenshot failed (code $errorCode).")
+                            }
+                            cont.resume(result)
                         }
                     }
                 )
-            } catch (_: Exception) {
-                if (cont.isActive) cont.resume(null)
+            } catch (_: SecurityException) {
+                if (cont.isActive) cont.resume(ScreenCaptureResult.SecureScreenBlocked)
+            } catch (e: Exception) {
+                if (cont.isActive) cont.resume(ScreenCaptureResult.Unavailable(e.message ?: "Screenshot error."))
             }
         }
     }
+
+    suspend fun captureScreenBase64(maxWidth: Int = 720, quality: Int = 65): String? =
+        (captureScreenResult(maxWidth, quality) as? ScreenCaptureResult.Success)?.base64Jpeg
 
     private fun encodeScreenshotResult(
         screenshot: ScreenshotResult,
@@ -182,25 +471,85 @@ class VesperAccessibilityService : AccessibilityService() {
             } finally {
                 hwBitmap.recycle()
             }
+        } catch (_: SecurityException) {
+            null
         } catch (_: Exception) {
             null
         } finally {
             try {
                 hwBuffer.close()
             } catch (_: Exception) {
-                // Ignore buffer close failure
             }
         }
     }
 
-    /**
-     * Clicks the best matching node by text, content description, or resource ID.
-     * Falls back to gesture tap at the node's center coordinates if ACTION_CLICK is rejected.
-     */
+    suspend fun tapNode(index: Int): Boolean {
+        val entry = lastIndexedNodes.firstOrNull { it.index == index } ?: return false
+        val target = findClickableAncestor(entry.nodeRef) ?: entry.nodeRef
+        if (try { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Exception) { false }) {
+            return true
+        }
+        return tapAt(entry.bounds.centerX().toFloat(), entry.bounds.centerY().toFloat())
+    }
+
+    suspend fun tapXY(normX: Int, normY: Int): Boolean {
+        val b = getScreenBounds()
+        val (px, py) = normToPx(normX, normY, b.width(), b.height())
+        if (_isKeyboardVisible.value && py >= keyboardTopY) {
+            // Avoid accidentally tapping soft keyboard keys when aiming below underlying viewport
+            hideKeyboard()
+            delay(200L)
+        }
+        return tapAt(px.toFloat(), py.toFloat())
+    }
+
+    suspend fun doubleTapXY(normX: Int, normY: Int): Boolean {
+        val b = getScreenBounds()
+        val (px, py) = normToPx(normX, normY, b.width(), b.height())
+        val first = tapAt(px.toFloat(), py.toFloat())
+        delay(95L)
+        val second = tapAt(px.toFloat(), py.toFloat())
+        return first && second
+    }
+
+    suspend fun longPressXY(normX: Int, normY: Int, durationMs: Long = 700L): Boolean {
+        val b = getScreenBounds()
+        val (px, py) = normToPx(normX, normY, b.width(), b.height())
+        val path = Path().apply { moveTo(px.toFloat().coerceAtLeast(1f), py.toFloat().coerceAtLeast(1f)) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(500L, 2000L))
+        return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
+    }
+
+    suspend fun swipeNorm(startNormX: Int, startNormY: Int, endNormX: Int, endNormY: Int, durationMs: Long = 320L): Boolean {
+        val b = getScreenBounds()
+        val (sx, sy) = normToPx(startNormX, startNormY, b.width(), b.height())
+        val (ex, ey) = normToPx(endNormX, endNormY, b.width(), b.height())
+        return swipe(sx.toFloat(), sy.toFloat(), ex.toFloat(), ey.toFloat(), durationMs)
+    }
+
+    suspend fun scrollToFind(
+        direction: ScrollDirection,
+        maxScrolls: Int = 3,
+        match: (ScreenPerception) -> Boolean
+    ): Boolean {
+        var prevHash = PhoneControlEngine.computeScreenHash(perceiveScreen().jsonSnapshot)
+        if (match(perceiveScreen())) return true
+        repeat(maxScrolls.coerceIn(1, 6)) {
+            scroll(direction)
+            delay(650L)
+            val current = perceiveScreen()
+            if (match(current)) return true
+            val newHash = PhoneControlEngine.computeScreenHash(current.jsonSnapshot)
+            if (newHash == prevHash) return false // reached end of list
+            prevHash = newHash
+        }
+        return false
+    }
+
     suspend fun clickByTextOrId(query: String): Boolean {
         val needle = query.trim()
         if (needle.isEmpty()) return false
-        val root = rootInActiveWindow ?: return false
+        val root = resolveTargetAppRoot() ?: return false
 
         val matched = findBestNode(root) { node ->
             val t = node.text?.toString().orEmpty()
@@ -219,10 +568,9 @@ class VesperAccessibilityService : AccessibilityService() {
         } ?: return false
 
         val clickTarget = findClickableAncestor(matched) ?: matched
-        if (clickTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+        if (try { clickTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Exception) { false }) {
             return true
         }
-
         val rect = Rect()
         clickTarget.getBoundsInScreen(rect)
         if (rect.width() <= 0 || rect.height() <= 0) return false
@@ -234,33 +582,24 @@ class VesperAccessibilityService : AccessibilityService() {
         val safeY = y.coerceAtLeast(1f)
         val path = Path().apply { moveTo(safeX, safeY) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 65L)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGestureSuspend(gesture)
+        return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
     }
 
-    suspend fun swipe(
-        x1: Float,
-        y1: Float,
-        x2: Float,
-        y2: Float,
-        durationMs: Long = 320L
-    ): Boolean {
+    suspend fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 320L): Boolean {
         val path = Path().apply {
             moveTo(x1.coerceAtLeast(1f), y1.coerceAtLeast(1f))
             lineTo(x2.coerceAtLeast(1f), y2.coerceAtLeast(1f))
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(80L, 1200L))
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGestureSuspend(gesture)
+        return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
     }
 
     suspend fun scroll(direction: ScrollDirection): Boolean {
-        val root = rootInActiveWindow
-        val metrics = resources.displayMetrics
-        val w = metrics.widthPixels.toFloat()
-        val h = metrics.heightPixels.toFloat()
+        val root = resolveTargetAppRoot()
+        val b = getScreenBounds()
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
 
-        // Try native accessibility scroll on the first scrollable container when moving UP/DOWN
         if (root != null && (direction == ScrollDirection.DOWN || direction == ScrollDirection.UP)) {
             val scrollable = findBestNode(root) { it.isScrollable && it.isVisibleToUser }
             if (scrollable != null) {
@@ -269,11 +608,10 @@ class VesperAccessibilityService : AccessibilityService() {
                 } else {
                     AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
                 }
-                if (scrollable.performAction(action)) return true
+                if (try { scrollable.performAction(action) } catch (_: Exception) { false }) return true
             }
         }
 
-        // Gesture fallback
         return when (direction) {
             ScrollDirection.DOWN -> swipe(w * 0.5f, h * 0.72f, w * 0.5f, h * 0.28f, 340L)
             ScrollDirection.UP -> swipe(w * 0.5f, h * 0.28f, w * 0.5f, h * 0.72f, 340L)
@@ -283,16 +621,18 @@ class VesperAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Enters text into the currently focused editable field (or the first editable field on screen).
-     * When [submit] is true, triggers IME Enter on Android 11+ or falls back to clicking the
-     * search/submit button or top autocomplete suggestion below the input box.
+     * 3-Tier reliable text entry:
+     * 1. Click/focus -> wait 300ms -> clear if needed -> ACTION_SET_TEXT.
+     * 2. Verify text actually updated; if not (WebView/WhatsApp/React Native/Unicode), paste via
+     *    ClipboardManager and restore the user's previous clipboard contents afterward.
+     * 3. If [submit] is true, execute ACTION_IME_ENTER (API 30+) -> visible search/send button -> top suggestion.
      */
     suspend fun typeText(
         text: String,
         clearFirst: Boolean = true,
         submit: Boolean = false
     ): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = resolveTargetAppRoot() ?: return false
         val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
             ?: findBestNode(root) { it.isEditable && it.isVisibleToUser }
             ?: return false
@@ -302,33 +642,47 @@ class VesperAccessibilityService : AccessibilityService() {
 
         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        delay(300L)
 
-        var entered = false
-        if (!clearFirst) {
+        val desiredText = if (!clearFirst) {
             val existing = target.text?.toString().orEmpty()
-            val combined = if (existing.isEmpty()) text else "$existing$text"
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
-            }
-            entered = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (existing.isEmpty()) text else "$existing$text"
         } else {
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            // Attempt select-all + clear on fields ignoring direct replacement
+            val existingLen = target.text?.length ?: 0
+            if (existingLen > 0) {
+                val selArgs = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existingLen)
+                }
+                target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                target.performAction(
+                    AccessibilityNodeInfo.ACTION_SET_TEXT,
+                    Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "") }
+                )
             }
-            entered = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            text
         }
 
-        if (!entered) {
-            entered = try {
-                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("vesper_input", text))
-                target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-            } catch (_: Exception) {
-                false
-            }
+        // Tier 1: Direct ACTION_SET_TEXT + verification
+        val setTextArgs = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, desiredText)
+        }
+        val tier1ReturnedTrue = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArgs)
+        delay(120L)
+        val updated = refreshNodeText(target, inputRect)
+        var verified = tier1ReturnedTrue && (
+            desiredText.isEmpty() ||
+                updated.contains(text.take(8), ignoreCase = true) ||
+                updated.equals(desiredText, ignoreCase = true)
+            )
+
+        // Tier 2: Clipboard paste fallback with save & restore
+        if (!verified) {
+            verified = pasteWithClipboardRestore(target, text)
         }
 
-        if (!entered) return false
+        if (!verified) return false
         if (submit) {
             delay(180L)
             submitSearchOrEnter(target, inputRect)
@@ -336,24 +690,75 @@ class VesperAccessibilityService : AccessibilityService() {
         return true
     }
 
+    private fun refreshNodeText(original: AccessibilityNodeInfo, fallbackRect: Rect): String {
+        try {
+            if (original.refresh()) {
+                original.text?.toString()?.let { return it }
+            }
+        } catch (_: Exception) {
+        }
+        val root = resolveTargetAppRoot() ?: return ""
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+        if (focused != null) return focused.text?.toString().orEmpty()
+        val sameRectNode = findBestNode(root) { n ->
+            if (!n.isEditable) return@findBestNode false
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            r == fallbackRect
+        }
+        return sameRectNode?.text?.toString().orEmpty()
+    }
+
+    private suspend fun pasteWithClipboardRestore(target: AccessibilityNodeInfo, text: String): Boolean {
+        return try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val previousClip = try {
+                if (clipboard.hasPrimaryClip()) clipboard.primaryClip else null
+            } catch (_: Exception) {
+                null
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("vesper_input", text))
+            delay(80L)
+            val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            delay(180L)
+            // Restore previous clipboard cleanly
+            try {
+                if (previousClip != null) {
+                    clipboard.setPrimaryClip(previousClip)
+                }
+            } catch (_: Exception) {
+            }
+            pasted
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun pressEnter(): Boolean {
+        val root = resolveTargetAppRoot() ?: return false
+        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+            ?: findBestNode(root) { it.isEditable && it.isVisibleToUser }
+            ?: return false
+        val rect = Rect()
+        target.getBoundsInScreen(rect)
+        return submitSearchOrEnter(target, rect)
+    }
+
     private suspend fun submitSearchOrEnter(
         originalTarget: AccessibilityNodeInfo,
         inputRect: Rect
-    ) {
-        val freshRoot = rootInActiveWindow
+    ): Boolean {
+        val freshRoot = resolveTargetAppRoot()
         val focusedInput = freshRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
             ?: originalTarget
 
-        // 1. Native Android 11+ IME Enter / Search action on the focused input node
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (focusedInput.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
-                return
+                return true
             }
         }
 
-        val root = freshRoot ?: return
-
-        // 2. Look for a visible Search / Go / Send / Submit button or icon (excluding the EditText itself)
+        val root = freshRoot ?: return false
         val submitButton = findBestNode(root) { node ->
             if (!node.isVisibleToUser || node.isEditable) return@findBestNode false
             val bounds = Rect()
@@ -366,22 +771,18 @@ class VesperAccessibilityService : AccessibilityService() {
             val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
             val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
 
-            resId in SUBMIT_RESOURCE_IDS ||
-                text in SUBMIT_LABELS ||
-                desc in SUBMIT_LABELS
+            resId in SUBMIT_RESOURCE_IDS || text in SUBMIT_LABELS || desc in SUBMIT_LABELS
         }
         if (submitButton != null) {
             val clickable = findClickableAncestor(submitButton) ?: submitButton
-            if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
+            if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
             val rect = Rect()
             clickable.getBoundsInScreen(rect)
             if (rect.width() > 0 && rect.height() > 0) {
-                tapAt(rect.centerX().toFloat(), rect.centerY().toFloat())
-                return
+                return tapAt(rect.centerX().toFloat(), rect.centerY().toFloat())
             }
         }
 
-        // 3. Fallback: tap the top clickable autocomplete suggestion directly below the input bar
         val suggestions = collectMatchingNodes(root) { node ->
             if (!node.isVisibleToUser || node.isEditable || !node.isClickable) return@collectMatchingNodes false
             val bounds = Rect()
@@ -394,14 +795,14 @@ class VesperAccessibilityService : AccessibilityService() {
             Rect().also { node.getBoundsInScreen(it) }.top
         }
         if (topSuggestion != null) {
-            if (!topSuggestion.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                val rect = Rect()
-                topSuggestion.getBoundsInScreen(rect)
-                if (rect.width() > 0 && rect.height() > 0) {
-                    tapAt(rect.centerX().toFloat(), rect.centerY().toFloat())
-                }
+            if (topSuggestion.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            val rect = Rect()
+            topSuggestion.getBoundsInScreen(rect)
+            if (rect.width() > 0 && rect.height() > 0) {
+                return tapAt(rect.centerX().toFloat(), rect.centerY().toFloat())
             }
         }
+        return false
     }
 
     private fun hasVisibleLabelOrChildText(node: AccessibilityNodeInfo): Boolean {
@@ -413,6 +814,16 @@ class VesperAccessibilityService : AccessibilityService() {
         return false
     }
 
+    /** Dismisses the soft keyboard ONLY when it is actually visible on screen. */
+    fun hideKeyboard(): Boolean {
+        refreshKeyboardState()
+        return if (_isKeyboardVisible.value) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        } else {
+            false
+        }
+    }
+
     fun performGlobal(key: GlobalKey): Boolean {
         val action = when (key) {
             GlobalKey.BACK -> GLOBAL_ACTION_BACK
@@ -420,6 +831,8 @@ class VesperAccessibilityService : AccessibilityService() {
             GlobalKey.RECENTS -> GLOBAL_ACTION_RECENTS
             GlobalKey.NOTIFICATIONS -> GLOBAL_ACTION_NOTIFICATIONS
             GlobalKey.QUICK_SETTINGS -> GLOBAL_ACTION_QUICK_SETTINGS
+            GlobalKey.LOCK_SCREEN -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) GLOBAL_ACTION_LOCK_SCREEN else return false
+            GlobalKey.TAKE_SCREENSHOT -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) GLOBAL_ACTION_TAKE_SCREENSHOT else return false
         }
         return performGlobalAction(action)
     }
@@ -439,9 +852,7 @@ class VesperAccessibilityService : AccessibilityService() {
                 },
                 null
             )
-            if (!dispatched && cont.isActive) {
-                cont.resume(false)
-            }
+            if (!dispatched && cont.isActive) cont.resume(false)
         }
 
     private fun findBestNode(
@@ -451,12 +862,10 @@ class VesperAccessibilityService : AccessibilityService() {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 220) {
+        while (queue.isNotEmpty() && visited < MAX_VISIT_NODES) {
             val node = queue.removeFirst()
             visited++
-            if (node.isVisibleToUser && predicate(node)) {
-                return node
-            }
+            if (node.isVisibleToUser && predicate(node)) return node
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { queue.add(it) }
             }
@@ -472,12 +881,10 @@ class VesperAccessibilityService : AccessibilityService() {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        while (queue.isNotEmpty() && visited < 220) {
+        while (queue.isNotEmpty() && visited < MAX_VISIT_NODES) {
             val node = queue.removeFirst()
             visited++
-            if (node.isVisibleToUser && predicate(node)) {
-                matches += node
-            }
+            if (node.isVisibleToUser && predicate(node)) matches += node
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { queue.add(it) }
             }
@@ -497,23 +904,16 @@ class VesperAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val MAX_TREE_NODES = 65
+        const val MAX_TREE_NODES = 65
+        const val MAX_VISIT_NODES = 260
+        const val SCREENSHOT_COOLDOWN_MS = 1150L
 
         private val SUBMIT_RESOURCE_IDS = setOf(
-            "search_go_btn",
-            "search_btn",
-            "search_mag_icon",
-            "send_button",
-            "send_btn",
-            "submit_button"
+            "search_go_btn", "search_btn", "search_mag_icon",
+            "send_button", "send_btn", "submit_button", "entry_send"
         )
 
-        private val SUBMIT_LABELS = setOf(
-            "search",
-            "go",
-            "send",
-            "submit"
-        )
+        private val SUBMIT_LABELS = setOf("search", "go", "send", "submit")
 
         @Volatile
         var instance: VesperAccessibilityService? = null
@@ -522,9 +922,44 @@ class VesperAccessibilityService : AccessibilityService() {
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
+        private val _isKeyboardVisible = MutableStateFlow(false)
+        val isKeyboardVisible: StateFlow<Boolean> = _isKeyboardVisible.asStateFlow()
+
         private val _currentPackageName = MutableStateFlow("")
         val currentPackageName: StateFlow<String> = _currentPackageName.asStateFlow()
 
         fun isServiceActive(): Boolean = instance != null && _isConnected.value
+
+        /** Pure helper: rejects VESPER's own package and blank/empty overlay windows. */
+        fun shouldAcceptWindowPackage(candidatePackage: String, ownPackage: String): Boolean {
+            val trimmed = candidatePackage.trim()
+            if (trimmed.isEmpty()) return false
+            if (trimmed == ownPackage) return false
+            return true
+        }
+
+        /** Pure helper: enforces 1150ms minimum screenshot cooldown. */
+        fun shouldThrottleScreenshot(nowMs: Long, lastCaptureMs: Long, cooldownMs: Long = SCREENSHOT_COOLDOWN_MS): Boolean {
+            if (lastCaptureMs <= 0L) return false
+            return (nowMs - lastCaptureMs) < cooldownMs
+        }
+
+        /** Pure helper: maps normalized 0..1000 coordinates to exact physical pixels. */
+        fun normToPx(normX: Int, normY: Int, screenWidth: Int, screenHeight: Int): Pair<Int, Int> {
+            val w = screenWidth.coerceAtLeast(1)
+            val h = screenHeight.coerceAtLeast(1)
+            val px = ((normX.coerceIn(0, 1000) / 1000f) * w).roundToInt().coerceIn(0, w - 1)
+            val py = ((normY.coerceIn(0, 1000) / 1000f) * h).roundToInt().coerceIn(0, h - 1)
+            return px to py
+        }
+
+        /** Pure helper: maps physical pixels to normalized 0..1000 coordinates. */
+        fun pxToNorm(px: Int, py: Int, screenWidth: Int, screenHeight: Int): Pair<Int, Int> {
+            val w = screenWidth.coerceAtLeast(1)
+            val h = screenHeight.coerceAtLeast(1)
+            val nx = ((px.toFloat() / w) * 1000f).roundToInt().coerceIn(0, 1000)
+            val ny = ((py.toFloat() / h) * 1000f).roundToInt().coerceIn(0, 1000)
+            return nx to ny
+        }
     }
 }

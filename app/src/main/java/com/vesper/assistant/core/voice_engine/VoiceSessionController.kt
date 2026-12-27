@@ -10,6 +10,8 @@ import com.vesper.assistant.core.config.ProviderRouter
 import com.vesper.assistant.core.config.SavedProviderProfile
 import com.vesper.assistant.core.config.VoiceProvider
 import com.vesper.assistant.core.personas.PersonaManager
+import com.vesper.assistant.core.phone_control.ToolCallRequest
+import com.vesper.assistant.core.phone_control.ToolCallResult
 import com.vesper.assistant.core.voices.VoicePreviewPlayer
 import com.vesper.assistant.core.voices.VoiceProfile
 import com.vesper.assistant.core.voices.VoiceRegistry
@@ -55,12 +57,15 @@ class VoiceSessionController(
     val failoverNotice: StateFlow<String?> = _failoverNotice.asStateFlow()
 
     private val _isAutomationPaused = MutableStateFlow(false)
+    private var isPhoneCallPaused: Boolean = false
+    private var isMediaEchoGuardActive: Boolean = false
 
     private var candidateQueue: List<SavedProviderProfile> = emptyList()
     private var activeCandidateIndex: Int = 0
     private var sessionContextSummary: String = ""
     private var sessionConfigSnapshot: AppConfig? = null
     private var onExternalEndCall: (() -> Unit)? = null
+    private var toolCallHandler: ((ToolCallRequest, (ToolCallResult) -> Unit) -> Unit)? = null
 
     var sessionStartedAtMs: Long = 0L
         private set
@@ -69,10 +74,17 @@ class VoiceSessionController(
         VesperVoiceForegroundService.setOnEndCallRequested {
             onExternalEndCall?.invoke()
         }
+        VesperVoiceForegroundService.setOnPhoneCallStateChanged { inCall ->
+            setPhoneCallPaused(inCall)
+        }
     }
 
     fun setOnExternalEndCall(handler: (() -> Unit)?) {
         onExternalEndCall = handler
+    }
+
+    fun setToolCallHandler(handler: ((ToolCallRequest, (ToolCallResult) -> Unit) -> Unit)?) {
+        toolCallHandler = handler
     }
 
     fun clearFailoverNotice() {
@@ -298,8 +310,20 @@ class VoiceSessionController(
                     _bargeInPulse.value = System.currentTimeMillis()
                     finalizePartial(TranscriptRole.ASSISTANT)
                 }
+
+                override fun onToolCall(request: ToolCallRequest, respond: (ToolCallResult) -> Unit) {
+                    if (engine !== activeEngine) return
+                    val handler = toolCallHandler
+                    if (handler != null) {
+                        handler(request, respond)
+                    } else {
+                        respond(ToolCallResult(request.callId, request.name, false, "Device control handler unavailable."))
+                    }
+                }
             }
         )
+        if (isPhoneCallPaused) engine.setPhoneCallPaused(true)
+        if (isMediaEchoGuardActive) engine.setMediaEchoGuardActive(true)
     }
 
     /**
@@ -349,6 +373,18 @@ class VoiceSessionController(
         updateForegroundServiceNotification()
     }
 
+    fun setPhoneCallPaused(paused: Boolean) {
+        isPhoneCallPaused = paused
+        activeEngine?.setPhoneCallPaused(paused)
+        if (paused) _inputAmplitude.value = 0f
+        updateForegroundServiceNotification()
+    }
+
+    fun setMediaEchoGuardActive(active: Boolean) {
+        isMediaEchoGuardActive = active
+        activeEngine?.setMediaEchoGuardActive(active)
+    }
+
     fun speakConfirmation(text: String) {
         val clean = text.trim()
         if (clean.isEmpty() || !_callState.value.isActive) return
@@ -361,6 +397,7 @@ class VoiceSessionController(
             return
         }
         val statusText = when {
+            isPhoneCallPaused -> appContext.getString(R.string.voice_fgs_in_call)
             _isAutomationPaused.value -> appContext.getString(R.string.voice_fgs_paused)
             state is VoiceCallState.Connecting -> appContext.getString(R.string.call_connecting)
             state is VoiceCallState.Reconnecting -> appContext.getString(R.string.call_reconnecting)

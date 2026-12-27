@@ -12,7 +12,9 @@ import com.vesper.assistant.core.config.SavedProviderProfile
 import com.vesper.assistant.core.phone_control.PermissionManager
 import com.vesper.assistant.core.phone_control.PhoneControlEngine
 import com.vesper.assistant.core.phone_control.PlannedStepAction
+import com.vesper.assistant.core.phone_control.ToolCallResult
 import com.vesper.assistant.core.phone_control.VesperAccessibilityService
+import com.vesper.assistant.core.phone_control.VesperToolRegistry
 import com.vesper.assistant.core.sessions.SessionMessage
 import com.vesper.assistant.core.sessions.SessionRecord
 import com.vesper.assistant.core.sessions.SessionRepository
@@ -157,17 +159,17 @@ class ExampleRobolectricTest {
     @Test
     fun `phoneControlEngine parses submit action screen hash and sparse detection`() {
         val tap = PhoneControlEngine.parsePlannedActionJson("""{"action":"tap","query":"Search","reason":"Open search"}""")
-        assertTrue(tap is PlannedStepAction.Tap)
-        assertEquals("Search", (tap as PlannedStepAction.Tap).query)
+        assertTrue(tap is PlannedStepAction.TapQuery)
+        assertEquals("Search", (tap as PlannedStepAction.TapQuery).query)
 
         val typeNoSubmit = PhoneControlEngine.parsePlannedActionJson("""{"action":"type","text":"lo-fi music"}""")
-        assertTrue(typeNoSubmit is PlannedStepAction.Type)
-        assertEquals("lo-fi music", (typeNoSubmit as PlannedStepAction.Type).text)
+        assertTrue(typeNoSubmit is PlannedStepAction.TypeText)
+        assertEquals("lo-fi music", (typeNoSubmit as PlannedStepAction.TypeText).text)
         assertFalse(typeNoSubmit.submit)
 
         val typeWithSubmit = PhoneControlEngine.parsePlannedActionJson("""{"action":"type","text":"vesper ai","submit":true}""")
-        assertTrue(typeWithSubmit is PlannedStepAction.Type)
-        assertEquals("vesper ai", (typeWithSubmit as PlannedStepAction.Type).text)
+        assertTrue(typeWithSubmit is PlannedStepAction.TypeText)
+        assertEquals("vesper ai", (typeWithSubmit as PlannedStepAction.TypeText).text)
         assertTrue(typeWithSubmit.submit)
 
         val scroll = PhoneControlEngine.parsePlannedActionJson("""{"action":"scroll","direction":"up"}""")
@@ -209,5 +211,136 @@ class ExampleRobolectricTest {
         assertEquals(15, summary.totalCount)
         assertEquals(7, summary.coreItems.size)
         assertEquals(8, summary.runtimeItems.size)
+    }
+
+    @Test
+    fun `phoneControlEngine extracts balanced json and parses all 18 actions`() {
+        val fenced = "Here is the next step:\n```json\n{\"action\":\"tap_node\",\"index\":4,\"sensitive\":true,\"reason\":\"Confirm pay\"}\n```\nDone."
+        assertEquals(
+            """{"action":"tap_node","index":4,"sensitive":true,"reason":"Confirm pay"}""",
+            PhoneControlEngine.extractBalancedJsonObject(fenced)
+        )
+
+        val tapNode = PhoneControlEngine.parsePlannedActionJson(fenced) as PlannedStepAction.TapNode
+        assertEquals(4, tapNode.index)
+        assertTrue(tapNode.sensitive)
+
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"open_app","app":"YouTube"}""") is PlannedStepAction.OpenApp)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"tap_xy","x":500,"y":300}""") is PlannedStepAction.TapXY)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"double_tap_xy","x":400,"y":400}""") is PlannedStepAction.DoubleTapXY)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"long_press_xy","x":200,"y":700,"duration_ms":800}""") is PlannedStepAction.LongPressXY)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"clear_and_type","text":"vesper","submit":true}""") is PlannedStepAction.ClearAndType)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"swipe","x1":200,"y1":800,"x2":200,"y2":200}""") is PlannedStepAction.Swipe)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"press_enter"}""") is PlannedStepAction.PressEnter)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"hide_keyboard"}""") is PlannedStepAction.HideKeyboard)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"back"}""") is PlannedStepAction.Back)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"home"}""") is PlannedStepAction.Home)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"recents"}""") is PlannedStepAction.Recents)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"wait","ms":900}""") is PlannedStepAction.Wait)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"ask_user_handover","reason":"Enter OTP"}""") is PlannedStepAction.AskUserHandover)
+        assertTrue(PhoneControlEngine.parsePlannedActionJson("""{"action":"fail","reason":"App crashed"}""") is PlannedStepAction.Fail)
+    }
+
+    @Test
+    fun `vesperToolRegistry exports all 18 tool schemas across providers`() {
+        assertEquals(18, VesperToolRegistry.toolNames.size)
+        assertEquals(
+            18,
+            VesperToolRegistry.toGeminiToolsArray()
+                .getJSONObject(0)
+                .getJSONArray("functionDeclarations")
+                .length()
+        )
+        assertEquals(18, VesperToolRegistry.toOpenAiChatToolsArray().length())
+        assertEquals(18, VesperToolRegistry.toOpenAiRealtimeToolsArray().length())
+        assertEquals(18, VesperToolRegistry.toAnthropicToolsArray().length())
+        val fallback = VesperToolRegistry.toCompactPromptFallback()
+        assertTrue(fallback.contains("open_app"))
+        assertTrue(fallback.contains("automate_app_task"))
+    }
+
+    @Test
+    fun `chatEngine parses fallback tool json and executes native openAi tool call`() = runBlocking {
+        val parsed = ChatEngine.parseFallbackToolCallJson("""{"vesper_tool":"open_app","arguments":{"app_name":"YouTube"}}""")
+        assertEquals("open_app", parsed?.name)
+        assertEquals("YouTube", org.json.JSONObject(parsed!!.argumentsJson).optString("app_name"))
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+        var executedToolName: String? = null
+        var executedApp: String? = null
+
+        server.createContext("/v1/chat/completions") { exchange ->
+            val sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"open_app\",\"arguments\":\"{\\\"app_name\\\":\\\"YouTube\\\"}\"}}]}}]}\n\n" +
+                "data: [DONE]\n\n"
+            val bytes = sse.toByteArray()
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+
+        try {
+            val router = ProviderRouter()
+            val profile = SavedProviderProfile(
+                id = "t1",
+                apiMode = ApiMode.CUSTOM,
+                displayName = "TestTool",
+                baseUrl = "http://127.0.0.1:$port/v1",
+                modelId = "gpt-4o-mini",
+                protocol = CustomApiProtocol.OPENAI_COMPATIBLE,
+                priorityRank = 1,
+                hasApiKey = true
+            )
+            val output = ChatEngine().streamWithFailover(
+                router = router,
+                candidates = listOf(profile),
+                resolveApiKey = { "key" },
+                systemInstruction = "Use tools.",
+                history = listOf(ChatMessage(role = ChatRole.USER, text = "Open YouTube")),
+                onToolCall = { req ->
+                    executedToolName = req.name
+                    executedApp = org.json.JSONObject(req.argumentsJson).optString("app_name")
+                    ToolCallResult(
+                        callId = req.callId,
+                        name = req.name,
+                        success = true,
+                        resultText = "Opened YouTube."
+                    )
+                }
+            ).toList().joinToString("")
+
+            assertEquals("open_app", executedToolName)
+            assertEquals("YouTube", executedApp)
+            assertTrue(output.contains("Opened YouTube."))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `phoneControlEngine filters out realtime websocket only voice models`() {
+        val wsVoice = SavedProviderProfile(
+            id = "ws1",
+            apiMode = ApiMode.CUSTOM,
+            displayName = "Realtime",
+            baseUrl = "wss://api.openai.com/v1/realtime",
+            modelId = "gpt-4o-realtime-preview",
+            protocol = CustomApiProtocol.OPENAI_COMPATIBLE,
+            priorityRank = 1,
+            hasApiKey = true
+        )
+        val fastText = SavedProviderProfile(
+            id = "txt1",
+            apiMode = ApiMode.CUSTOM,
+            displayName = "TextModel",
+            baseUrl = "https://api.openai.com/v1",
+            modelId = "gpt-4o-mini",
+            protocol = CustomApiProtocol.OPENAI_COMPATIBLE,
+            priorityRank = 2,
+            hasApiKey = true
+        )
+        val filtered = PhoneControlEngine.filterPlannerCandidates(ProviderRouter(), listOf(wsVoice, fastText))
+        assertEquals(listOf("txt1"), filtered.map { it.id })
     }
 }

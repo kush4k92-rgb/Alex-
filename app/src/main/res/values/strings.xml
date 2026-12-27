@@ -120,8 +120,23 @@
     <string name="overlay_confirm_title">Confirm Action</string>
     <string name="overlay_action_allow">Allow</string>
     <string name="overlay_action_cancel">Cancel</string>
+    <string name="overlay_action_resume">Resume</string>
+    <string name="overlay_handover_title">Action Required</string>
     <string name="overlay_channel_name">VESPER Phone Control</string>
     <string name="overlay_notification_title">VESPER Control Active</string>
+    <string name="diagnostics_title">Diagnostics</string>
+    <string name="diagnostics_subtitle">Live service status &amp; task trace</string>
+    <string name="diagnostics_accessibility">Accessibility</string>
+    <string name="diagnostics_overlay">Overlay</string>
+    <string name="diagnostics_notifications">Notifications</string>
+    <string name="diagnostics_connected">Connected</string>
+    <string name="diagnostics_disconnected">Disconnected</string>
+    <string name="diagnostics_active">Active</string>
+    <string name="diagnostics_off">Off</string>
+    <string name="diagnostics_trace_title">Last Task Trace</string>
+    <string name="diagnostics_trace_empty">No automation tasks run yet.</string>
+    <string name="diagnostics_oem_helper">OEM Battery &amp; AutoStart Helper</string>
+    <string name="voice_fgs_in_call">Paused for Phone Call</string>
 
     <!-- Content Descriptions -->
     <string name="cd_back">Back</string>

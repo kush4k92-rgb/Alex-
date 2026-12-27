@@ -116,6 +116,8 @@ private fun VesperApp(viewModel: VesperViewModel) {
     val permissionsSummary by viewModel.permissionsSummary.collectAsStateWithLifecycle()
     val showPermissionsShortcut by viewModel.showPermissionsShortcut.collectAsStateWithLifecycle()
     val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
+    val pendingHandover by viewModel.pendingHandover.collectAsStateWithLifecycle()
+    val diagnosticsSnapshot by viewModel.diagnosticsSnapshot.collectAsStateWithLifecycle()
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -220,6 +222,8 @@ private fun VesperApp(viewModel: VesperViewModel) {
 
                 VesperScreen.CustomApp -> CustomAppScreen(
                     permissionsSummary = permissionsSummary,
+                    diagnostics = diagnosticsSnapshot,
+                    onRefreshDiagnostics = viewModel::refreshDiagnostics,
                     onOpenPermissions = viewModel::openPermissions,
                     onBack = viewModel::navigateBack
                 )
@@ -319,6 +323,49 @@ private fun VesperApp(viewModel: VesperViewModel) {
                     TextButton(
                         onClick = { viewModel.resolveConfirmation(false) },
                         modifier = Modifier.testTag("safety_confirm_cancel_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.overlay_action_cancel),
+                            color = CoolGrey
+                        )
+                    }
+                }
+            )
+        }
+
+        pendingHandover?.let { handover ->
+            AlertDialog(
+                onDismissRequest = { viewModel.resolveHandover(false) },
+                containerColor = SlateSurface,
+                title = {
+                    Text(
+                        text = handover.title,
+                        color = CrispWhite,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                text = {
+                    Text(
+                        text = handover.detail,
+                        color = CoolGrey
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { viewModel.resolveHandover(true) },
+                        modifier = Modifier.testTag("handover_resume_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.overlay_action_resume),
+                            color = NeonCyan,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { viewModel.resolveHandover(false) },
+                        modifier = Modifier.testTag("handover_cancel_button")
                     ) {
                         Text(
                             text = stringResource(R.string.overlay_action_cancel),

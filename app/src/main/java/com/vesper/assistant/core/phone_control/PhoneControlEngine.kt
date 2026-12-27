@@ -5,16 +5,15 @@ import com.vesper.assistant.core.chat_engine.ChatAttachment
 import com.vesper.assistant.core.chat_engine.ChatEngine
 import com.vesper.assistant.core.chat_engine.ChatMessage
 import com.vesper.assistant.core.chat_engine.ChatRole
+import com.vesper.assistant.core.config.ApiMode
+import com.vesper.assistant.core.config.AppConfig
 import com.vesper.assistant.core.config.ProviderRouter
 import com.vesper.assistant.core.config.SavedProviderProfile
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.Locale
@@ -25,30 +24,168 @@ data class PhoneControlOutcome(
     val needsPermissionsShortcut: Boolean = false
 )
 
-enum class ConnectivityTarget { WIFI, MOBILE_DATA, HOTSPOT }
+enum class ConnectivityTarget { WIFI, MOBILE_DATA, HOTSPOT, BLUETOOTH, LOCATION }
 
 data class ConnectivityCommand(
     val target: ConnectivityTarget,
     val turnOn: Boolean?
 )
 
+/**
+ * Full 18-action autonomous UI planner schema (plus query-tap fallback compatibility).
+ */
 sealed interface PlannedStepAction {
-    data class Tap(val query: String? = null, val x: Float? = null, val y: Float? = null, val reason: String = "") : PlannedStepAction
-    data class Type(val text: String, val submit: Boolean = false, val reason: String = "") : PlannedStepAction
-    data class Scroll(val direction: VesperAccessibilityService.ScrollDirection, val reason: String = "") : PlannedStepAction
-    data object Back : PlannedStepAction
-    data class Wait(val ms: Long = 800L) : PlannedStepAction
-    data class Done(val summary: String) : PlannedStepAction
+    val reason: String
+    val workingMemory: String
+    val sensitive: Boolean
+
+    data class OpenApp(
+        val appName: String,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class TapNode(
+        val index: Int,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class TapQuery(
+        val query: String,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class TapXY(
+        val x: Int,
+        val y: Int,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class DoubleTapXY(
+        val x: Int,
+        val y: Int,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class LongPressXY(
+        val x: Int,
+        val y: Int,
+        val durationMs: Long = 700L,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class TypeText(
+        val text: String,
+        val submit: Boolean = false,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class ClearAndType(
+        val text: String,
+        val submit: Boolean = false,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class Scroll(
+        val direction: VesperAccessibilityService.ScrollDirection,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class Swipe(
+        val startX: Int,
+        val startY: Int,
+        val endX: Int,
+        val endY: Int,
+        val durationMs: Long = 320L,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class PressEnter(
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class HideKeyboard(
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class Back(
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class Home(
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class Recents(
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class Wait(
+        val ms: Long = 700L,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class AskUserHandover(
+        val message: String,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class Done(
+        val summary: String,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
+
+    data class Fail(
+        val error: String,
+        override val reason: String = "",
+        override val workingMemory: String = "",
+        override val sensitive: Boolean = false
+    ) : PlannedStepAction
 }
 
 /**
- * Human-like Phone & App Control Engine:
- * - Recognizes fast direct device commands (open app, flashlight, brightness, volume, DND, alarm,
- *   notifications, call, SMS, and Android 10+ Wi-Fi/Mobile Data/Hotspot connectivity toggles).
- * - Executes multi-step in-app tasks (max 12 steps) with normalized screen hashing for stuck-loop
- *   & popup auto-recovery, IME enter/search submission, and Android 11+ screenshot vision fallback.
- * - Enforces mandatory Allow/Cancel confirmation before any sensitive or irreversible action while
- *   cleanly pausing & resuming active voice recognition around automation.
+ * Layer B autonomous multi-step UI planner & executor (max 15 steps):
+ * - Token-safe rolling context (goal, current_app, working_memory, last 4 summaries, pruned node list,
+ *   and at most 1 screenshot when screen is sparse/WebView, previous action failed, or stuck >= 2).
+ * - Fast text/multimodal model routing via ProviderRouter.buildChatCandidates (never WS Live voice models).
+ * - Strict balanced JSON extraction + 1 silent format-repair retry.
+ * - All 18 actions including FLAG_SECURE handover, popup recovery, STUCK_WARNING, and mandatory
+ *   confirmation gate on sensitive/payment actions.
  */
 class PhoneControlEngine(
     private val context: Context,
@@ -61,473 +198,419 @@ class PhoneControlEngine(
 
     @Volatile
     private var stopRequested = false
-    private var activeLoopJob: Job? = null
-
-    init {
-        VesperControlOverlayService.setOnStopRequested {
-            stopCurrentTask()
-        }
-    }
 
     fun stopCurrentTask() {
         stopRequested = true
-        activeLoopJob?.cancel()
-        activeLoopJob = null
         chatEngine.cancelActive()
         VesperControlOverlayService.hide(appContext)
         _isRunning.value = false
     }
 
-    /**
-     * Checks if [userPrompt] requests a phone/app control action. If so, executes it safely
-     * (fast tool or multi-step AI loop) and returns handled = true with a concise reply.
-     */
-    suspend fun tryHandleCommand(
-        userPrompt: String,
-        router: ProviderRouter,
-        candidates: List<SavedProviderProfile>,
-        resolveApiKey: (SavedProviderProfile) -> String,
-        onAutomationPauseChanged: (Boolean) -> Unit = {}
-    ): PhoneControlOutcome {
-        val raw = userPrompt.trim()
-        val lower = raw.lowercase(Locale.US)
-        if (raw.isEmpty()) return PhoneControlOutcome(false, "")
-
-        // 1. Check fast direct commands first (including connectivity & confirmation-gated call/SMS)
-        parseAndRunFastCommand(raw, lower, onAutomationPauseChanged)?.let { return it }
-
-        // 2. Check multi-step app automation intents (e.g., "Open YouTube and search lo-fi music")
-        val multiStep = parseOpenAndAct(raw)
-        if (multiStep != null) {
-            return runMultiStepTask(
-                appName = multiStep.first,
-                goal = multiStep.second,
-                router = router,
-                candidates = candidates,
-                resolveApiKey = resolveApiKey,
-                onAutomationPauseChanged = onAutomationPauseChanged
-            )
-        }
-
-        // 3. Plain "open <app>"
-        val openAppMatch = Regex("""^(?:please\s+)?(?:open|launch|start)\s+([a-zA-Z0-9 .+\-]{2,36})$""", RegexOption.IGNORE_CASE)
-            .find(raw)
-        if (openAppMatch != null) {
-            val targetApp = openAppMatch.groupValues[1].trim()
-                .removeSuffix(" app").removeSuffix(" please").trim()
-            if (targetApp.isNotEmpty() && targetApp.lowercase(Locale.US) !in NON_APP_WORDS) {
-                VesperControlOverlayService.showStatus(appContext, "Opening $targetApp...")
-                val result = PhoneControlTools.openApp(appContext, targetApp)
-                delay(450L)
-                VesperControlOverlayService.hide(appContext)
-                return PhoneControlOutcome(true, result.message, result.missingPermission != null)
-            }
-        }
-
-        return PhoneControlOutcome(false, "")
-    }
-
-    private suspend fun parseAndRunFastCommand(
-        raw: String,
-        lower: String,
-        onAutomationPauseChanged: (Boolean) -> Unit
-    ): PhoneControlOutcome? {
-        // Connectivity toggles: Wi-Fi / Mobile Data / Hotspot
-        parseConnectivityCommand(lower)?.let { cmd ->
-            val a11yWillAct = VesperAccessibilityService.isServiceActive()
-            if (a11yWillAct) onAutomationPauseChanged(true)
-            return try {
-                val res = when (cmd.target) {
-                    ConnectivityTarget.WIFI -> PhoneControlTools.toggleWifi(appContext, cmd.turnOn)
-                    ConnectivityTarget.MOBILE_DATA -> PhoneControlTools.toggleMobileData(appContext, cmd.turnOn)
-                    ConnectivityTarget.HOTSPOT -> PhoneControlTools.toggleHotspot(appContext, cmd.turnOn)
-                }
-                PhoneControlOutcome(true, res.message, res.missingPermission != null)
-            } finally {
-                if (a11yWillAct) onAutomationPauseChanged(false)
-            }
-        }
-
-        // Flashlight ON / OFF
-        if (lower.contains("flashlight") || lower.contains("torch")) {
-            val turnOn = lower.contains("on") || lower.contains("enable") || lower.contains("start")
-            val turnOff = lower.contains("off") || lower.contains("disable") || lower.contains("stop")
-            if (turnOn || turnOff) {
-                val res = PhoneControlTools.toggleFlashlight(appContext, turnOn && !turnOff)
-                return PhoneControlOutcome(true, res.message, res.missingPermission != null)
-            }
-        }
-
-        // Brightness
-        if (lower.contains("brightness")) {
-            val pctMatch = Regex("""(\d{1,3})\s*%?""").find(lower)
-            val pct = when {
-                pctMatch != null -> pctMatch.groupValues[1].toInt()
-                lower.contains("max") || lower.contains("full") -> 100
-                lower.contains("half") || lower.contains("medium") -> 50
-                lower.contains("low") || lower.contains("dim") || lower.contains("min") -> 15
-                else -> return null
-            }
-            val res = PhoneControlTools.setBrightness(appContext, pct)
-            return PhoneControlOutcome(true, res.message, res.missingPermission != null)
-        }
-
-        // Volume
-        if (lower.contains("volume")) {
-            val pctMatch = Regex("""(\d{1,3})\s*%?""").find(lower)
-            val pct = when {
-                pctMatch != null -> pctMatch.groupValues[1].toInt()
-                lower.contains("max") || lower.contains("full") -> 100
-                lower.contains("mute") || lower.contains("zero") -> 0
-                lower.contains("half") || lower.contains("medium") -> 50
-                lower.contains("low") -> 25
-                else -> return null
-            }
-            val stream = when {
-                lower.contains("alarm") -> "alarm"
-                lower.contains("ring") -> "ring"
-                lower.contains("call") -> "call"
-                lower.contains("notification") -> "notification"
-                else -> "media"
-            }
-            val res = PhoneControlTools.setVolume(appContext, stream, pct)
-            return PhoneControlOutcome(true, res.message, res.missingPermission != null)
-        }
-
-        // DND / Silent / Vibrate / Ring
-        if (lower.contains("do not disturb") || Regex("""\bdnd\b""").containsMatchIn(lower) ||
-            lower.contains("silent mode") || lower.contains("vibrate mode") ||
-            lower.contains("put phone on silent") || lower.contains("ring mode")
-        ) {
-            val mode = when {
-                lower.contains("off") || lower.contains("disable") || lower.contains("ring mode") || lower.contains("normal") -> "normal"
-                lower.contains("vibrate") -> "vibrate"
-                lower.contains("silent") -> "silent"
-                else -> "dnd"
-            }
-            val res = PhoneControlTools.setDndMode(appContext, mode)
-            return PhoneControlOutcome(true, res.message, res.missingPermission != null)
-        }
-
-        // Set Alarm
-        val alarmRegex = Regex("""alarm\s+(?:for|at)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?""", RegexOption.IGNORE_CASE)
-        alarmRegex.find(raw)?.let { m ->
-            var hour = m.groupValues[1].toInt()
-            val minute = m.groupValues[2].toIntOrNull() ?: 0
-            val amPm = m.groupValues[3].lowercase(Locale.US)
-            if (amPm == "pm" && hour < 12) hour += 12
-            if (amPm == "am" && hour == 12) hour = 0
-            val res = PhoneControlTools.setAlarm(appContext, hour, minute, "")
-            return PhoneControlOutcome(true, res.message, res.missingPermission != null)
-        }
-
-        // Read Notifications
-        if (lower.contains("notification") && (lower.contains("read") || lower.contains("check") || lower.contains("show") || lower.contains("any") || lower.contains("my "))) {
-            val filter = Regex("""from\s+([a-zA-Z0-9 ]+)""", RegexOption.IGNORE_CASE)
-                .find(raw)?.groupValues?.get(1)?.trim()
-            val res = PhoneControlTools.getActiveNotifications(appContext, filter)
-            return PhoneControlOutcome(true, res.message, res.missingPermission != null)
-        }
-
-        // Make Call (MANDATORY confirmation gate)
-        val callMatch = Regex("""^(?:please\s+)?(?:call|dial|phone)\s+(.+)$""", RegexOption.IGNORE_CASE).find(raw)
-        if (callMatch != null && !lower.contains("voice call")) {
-            val targetRaw = callMatch.groupValues[1].trim()
-            val (displayName, number) = PhoneControlTools.resolveContactNumber(appContext, targetRaw)
-            if (number == null) {
-                return PhoneControlOutcome(
-                    handled = true,
-                    responseText = "I couldn't resolve a phone number for \"$targetRaw\". Check Contacts permission or share the number directly.",
-                    needsPermissionsShortcut = !PermissionManager.arePermissionsGranted(appContext, listOf(android.Manifest.permission.READ_CONTACTS))
-                )
-            }
-            if (!PermissionManager.arePermissionsGranted(appContext, listOf(android.Manifest.permission.CALL_PHONE))) {
-                return PhoneControlOutcome(
-                    handled = true,
-                    responseText = "Phone & Calls permission is off. Enable it in Settings → Custom App → Permissions to place calls.",
-                    needsPermissionsShortcut = true
-                )
-            }
-            onAutomationPauseChanged(true)
-            return try {
-                VesperControlOverlayService.showStatus(appContext, "Confirm call to $displayName...")
-                val allowed = VesperControlOverlayService.requestConfirmation(
-                    context = appContext,
-                    title = "Place Phone Call?",
-                    detail = "VESPER wants to call $displayName ($number)."
-                )
-                val result = if (allowed) {
-                    PhoneControlTools.makeCall(appContext, number)
-                } else {
-                    ToolExecutionResult(false, "Call to $displayName cancelled.")
-                }
-                PhoneControlOutcome(true, result.message, result.missingPermission != null)
-            } finally {
-                VesperControlOverlayService.hide(appContext)
-                onAutomationPauseChanged(false)
-            }
-        }
-
-        // Send SMS (MANDATORY confirmation gate)
-        val smsMatch = Regex(
-            """^(?:please\s+)?(?:send\s+(?:an?\s+)?sms|text|message)\s+(?:to\s+)?(.+?)\s+(?:saying|that|:|-)\s+(.+)$""",
-            RegexOption.IGNORE_CASE
-        ).find(raw)
-        if (smsMatch != null && !lower.contains("whatsapp")) {
-            val recipientRaw = smsMatch.groupValues[1].trim()
-            val body = smsMatch.groupValues[2].trim()
-            val (displayName, number) = PhoneControlTools.resolveContactNumber(appContext, recipientRaw)
-            if (number == null) {
-                return PhoneControlOutcome(
-                    handled = true,
-                    responseText = "I couldn't find a phone number for \"$recipientRaw\". Enable Contacts permission or include the number.",
-                    needsPermissionsShortcut = !PermissionManager.arePermissionsGranted(appContext, listOf(android.Manifest.permission.READ_CONTACTS))
-                )
-            }
-            if (!PermissionManager.arePermissionsGranted(appContext, listOf(android.Manifest.permission.SEND_SMS))) {
-                return PhoneControlOutcome(
-                    handled = true,
-                    responseText = "SMS Messages permission is off. Enable it in Settings → Custom App → Permissions to send texts.",
-                    needsPermissionsShortcut = true
-                )
-            }
-            onAutomationPauseChanged(true)
-            return try {
-                VesperControlOverlayService.showStatus(appContext, "Confirm SMS to $displayName...")
-                val allowed = VesperControlOverlayService.requestConfirmation(
-                    context = appContext,
-                    title = "Send Text Message?",
-                    detail = "To: $displayName ($number)\nMessage: \"$body\""
-                )
-                val result = if (allowed) {
-                    PhoneControlTools.sendSms(appContext, number, body)
-                } else {
-                    ToolExecutionResult(false, "SMS to $displayName cancelled.")
-                }
-                PhoneControlOutcome(true, result.message, result.missingPermission != null)
-            } finally {
-                VesperControlOverlayService.hide(appContext)
-                onAutomationPauseChanged(false)
-            }
-        }
-
-        return null
-    }
-
-    private suspend fun runMultiStepTask(
+    suspend fun runMultiStepTask(
         appName: String,
         goal: String,
         router: ProviderRouter,
         candidates: List<SavedProviderProfile>,
         resolveApiKey: (SavedProviderProfile) -> String,
-        onAutomationPauseChanged: (Boolean) -> Unit
+        onAutomationPauseChanged: (Boolean) -> Unit = {},
+        onTraceStep: (DiagnosticTraceEntry) -> Unit = {},
+        onStateChanged: (AutomationState) -> Unit = {}
     ): PhoneControlOutcome {
         if (!PermissionManager.isAccessibilityEnabled(appContext)) {
-            return PhoneControlOutcome(
-                handled = true,
-                responseText = "Accessibility Service is off. Enable it in Settings → Custom App → Permissions so I can operate $appName for you.",
-                needsPermissionsShortcut = true
-            )
+            val msg = "Accessibility Service is off. Enable it in Settings → Custom App → Permissions so I can operate $appName."
+            onTraceStep(DiagnosticTraceEntry(step = 0, action = "preflight", detail = msg, success = false))
+            return PhoneControlOutcome(handled = true, responseText = msg, needsPermissionsShortcut = true)
         }
         val a11y = VesperAccessibilityService.instance
-            ?: return PhoneControlOutcome(
-                handled = true,
-                responseText = "Accessibility Service isn't connected yet. Toggle it in Settings → Custom App → Permissions.",
-                needsPermissionsShortcut = true
-            )
-        if (candidates.isEmpty()) {
-            return PhoneControlOutcome(
-                handled = true,
-                responseText = "Add and enable an AI provider in AI Provider before running multi-step app automation."
-            )
+        if (a11y == null || !VesperAccessibilityService.isServiceActive()) {
+            val msg = "Accessibility Service isn't connected yet. Toggle it off and on in Settings → Custom App → Permissions."
+            onTraceStep(DiagnosticTraceEntry(step = 0, action = "preflight", detail = msg, success = false))
+            return PhoneControlOutcome(handled = true, responseText = msg, needsPermissionsShortcut = true)
+        }
+
+        val plannerCandidates = filterPlannerCandidates(router, candidates)
+        if (plannerCandidates.isEmpty()) {
+            val msg = "Add and enable a text/multimodal AI provider in AI Provider before running multi-step app automation."
+            onTraceStep(DiagnosticTraceEntry(step = 0, action = "preflight", detail = msg, success = false))
+            return PhoneControlOutcome(handled = true, responseText = msg)
         }
 
         stopRequested = false
         _isRunning.value = true
+        onStateChanged(AutomationState.RUNNING)
         onAutomationPauseChanged(true)
-        val historyLog = mutableListOf<String>()
+
+        val recentSummaries = ArrayDeque<String>()
+        var workingMemory = ""
         var lastScreenHash = ""
         var consecutiveSameScreenCount = 0
         var lastActionFailed = false
+        var consecutiveFailures = 0
 
         return try {
-            coroutineScope {
-                activeLoopJob = launch { }
+            val startTargetPkg = PhoneControlTools.resolveAppPackage(appContext, appName)
+            if (appName.isNotBlank()) {
                 VesperControlOverlayService.showStatus(appContext, "Opening $appName...")
                 val launchResult = PhoneControlTools.openApp(appContext, appName)
+                onTraceStep(
+                    DiagnosticTraceEntry(
+                        step = 0,
+                        action = "open_app($appName)",
+                        detail = launchResult.message,
+                        success = launchResult.success
+                    )
+                )
                 if (!launchResult.success) {
-                    return@coroutineScope PhoneControlOutcome(true, launchResult.message)
+                    return PhoneControlOutcome(true, launchResult.message)
                 }
-                delay(1_100L)
+                a11y.waitForUiSettle(targetPackage = startTargetPkg, minWaitMs = 600L, maxWaitMs = 4200L)
+            }
 
-                for (step in 1..MAX_STEPS) {
-                    if (stopRequested) {
-                        return@coroutineScope PhoneControlOutcome(true, "Stopped phone control task.")
-                    }
+            for (step in 1..MAX_STEPS) {
+                if (stopRequested) {
+                    return PhoneControlOutcome(true, "Stopped phone control task.")
+                }
 
-                    VesperControlOverlayService.showStatus(appContext, "Step $step/$MAX_STEPS • Reading screen...")
-                    val screenJson = a11y.dumpScreenTree()
-                    val currentHash = computeScreenHash(screenJson)
-                    if (currentHash == lastScreenHash) {
-                        consecutiveSameScreenCount++
-                    } else {
-                        consecutiveSameScreenCount = 0
-                        lastScreenHash = currentHash
-                    }
+                VesperControlOverlayService.showStatus(appContext, "Step $step/$MAX_STEPS • Reading screen...")
+                val perception = a11y.perceiveScreen()
+                val currentHash = computeScreenHash(perception.jsonSnapshot)
+                if (currentHash == lastScreenHash) {
+                    consecutiveSameScreenCount++
+                } else {
+                    consecutiveSameScreenCount = 0
+                    lastScreenHash = currentHash
+                }
 
-                    // Stuck-loop & blocker popup auto-recovery
-                    if (consecutiveSameScreenCount >= 2 || (lastActionFailed && consecutiveSameScreenCount >= 1)) {
-                        var dismissedPopup: String? = null
-                        for (label in BLOCKER_DISMISS_LABELS) {
-                            if (a11y.clickByTextOrId(label)) {
-                                dismissedPopup = label
-                                break
-                            }
-                        }
-                        if (dismissedPopup != null) {
-                            VesperControlOverlayService.showStatus(appContext, "Dismissed \"$dismissedPopup\"...")
-                            historyLog += "Step $step: auto-dismissed popup \"$dismissedPopup\""
-                            lastActionFailed = false
-                            delay(750L)
-                            continue
-                        }
-                        if (consecutiveSameScreenCount >= 3 || lastActionFailed) {
-                            VesperControlOverlayService.showStatus(appContext, "Recovering screen...")
-                            a11y.performGlobal(VesperAccessibilityService.GlobalKey.BACK)
-                            historyLog += "Step $step: auto-back stuck recovery"
-                            lastActionFailed = false
-                            delay(750L)
-                            continue
+                // Auto-dismiss common blocker popups when stuck
+                if (consecutiveSameScreenCount >= 2 || (lastActionFailed && consecutiveSameScreenCount >= 1)) {
+                    var dismissedPopup: String? = null
+                    for (label in BLOCKER_DISMISS_LABELS) {
+                        if (a11y.clickByTextOrId(label)) {
+                            dismissedPopup = label
+                            break
                         }
                     }
+                    if (dismissedPopup != null) {
+                        val note = "Dismissed popup \"$dismissedPopup\""
+                        VesperControlOverlayService.showStatus(appContext, note)
+                        pushSummary(recentSummaries, "S$step: $note")
+                        onTraceStep(DiagnosticTraceEntry(step = step, action = "popup_dismiss", detail = note, success = true))
+                        lastActionFailed = false
+                        a11y.waitForUiSettle(perception.packageName, minWaitMs = 400L, maxWaitMs = 2500L)
+                        continue
+                    }
+                }
 
-                    // Screenshot vision fallback when tree is sparse/unlabeled or stuck >= 2 steps
-                    val needsVision = isScreenSparseOrUnlabeled(screenJson) || consecutiveSameScreenCount >= 2
-                    val screenshotAttachment = if (needsVision) {
-                        VesperControlOverlayService.showStatus(appContext, "Step $step/$MAX_STEPS • Analyzing visual screen...")
-                        a11y.captureScreenBase64(maxWidth = 720, quality = 60)?.let { b64 ->
-                            ChatAttachment(
+                // Conditional screenshot vision fallback (1 image max, respects 1150ms cooldown + FLAG_SECURE)
+                val needsVision = perception.isSparseOrWebView || lastActionFailed || consecutiveSameScreenCount >= 2
+                var screenshotAttachment: ChatAttachment? = null
+                if (needsVision) {
+                    VesperControlOverlayService.showStatus(appContext, "Step $step/$MAX_STEPS • Inspecting screen...")
+                    when (val capture = a11y.captureScreenResult(maxWidth = 720, quality = 65)) {
+                        is ScreenCaptureResult.Success -> {
+                            screenshotAttachment = ChatAttachment(
                                 uriString = "screen://capture",
                                 displayName = "screen.jpg",
                                 mimeType = "image/jpeg",
-                                base64Data = b64
+                                base64Data = capture.base64Jpeg
                             )
                         }
-                    } else {
-                        null
-                    }
-
-                    val action = askAiForNextStep(
-                        goal = goal,
-                        screenJson = screenJson,
-                        step = step,
-                        historyLog = historyLog,
-                        stuckRepeatCount = consecutiveSameScreenCount,
-                        screenshotAttachment = screenshotAttachment,
-                        router = router,
-                        candidates = candidates,
-                        resolveApiKey = resolveApiKey
-                    ) ?: return@coroutineScope PhoneControlOutcome(
-                        true,
-                        "Couldn't decide the next step safely inside $appName."
-                    )
-
-                    if (stopRequested) {
-                        return@coroutineScope PhoneControlOutcome(true, "Stopped phone control task.")
-                    }
-
-                    // Mandatory safety confirmation gate for sensitive/irreversible UI actions
-                    val actionTextForCheck = when (action) {
-                        is PlannedStepAction.Tap -> "${action.query.orEmpty()} ${action.reason}"
-                        is PlannedStepAction.Type -> "${action.text} ${action.reason}"
-                        else -> ""
-                    }
-                    if (requiresConfirmation(actionTextForCheck, screenJson)) {
-                        val detail = when (action) {
-                            is PlannedStepAction.Tap -> "Tap \"${action.query ?: "screen element"}\" inside $appName.\n${action.reason}".trim()
-                            is PlannedStepAction.Type -> "Type \"${action.text.take(120)}\" inside $appName.\n${action.reason}".trim()
-                            else -> "Perform sensitive action inside $appName."
-                        }
-                        VesperControlOverlayService.showStatus(appContext, "Waiting for confirmation...")
-                        val allowed = VesperControlOverlayService.requestConfirmation(
-                            context = appContext,
-                            title = "Confirm Sensitive Action",
-                            detail = detail
-                        )
-                        if (!allowed) {
-                            return@coroutineScope PhoneControlOutcome(true, "Action cancelled for safety.")
-                        }
-                    }
-
-                    when (action) {
-                        is PlannedStepAction.Tap -> {
-                            val label = action.query?.takeIf { it.isNotBlank() } ?: "screen point"
-                            VesperControlOverlayService.showStatus(appContext, "Tapping $label...")
-                            val ok = if (!action.query.isNullOrBlank()) {
-                                a11y.clickByTextOrId(action.query)
-                            } else if (action.x != null && action.y != null) {
-                                a11y.tapAt(action.x, action.y)
-                            } else false
-                            lastActionFailed = !ok
-                            historyLog += "Step $step: tap($label) -> ${if (ok) "ok" else "not found"}"
-                        }
-                        is PlannedStepAction.Type -> {
-                            VesperControlOverlayService.showStatus(
-                                appContext,
-                                if (action.submit) "Typing & searching..." else "Typing text..."
+                        ScreenCaptureResult.SecureScreenBlocked -> {
+                            onStateChanged(AutomationState.PAUSED_HANDOVER)
+                            onTraceStep(
+                                DiagnosticTraceEntry(
+                                    step = step,
+                                    action = "secure_screen",
+                                    detail = "FLAG_SECURE screen blocked screenshot — requesting handover.",
+                                    success = true
+                                )
                             )
-                            val ok = a11y.typeText(action.text, clearFirst = true, submit = action.submit)
-                            lastActionFailed = !ok
-                            historyLog += "Step $step: type(\"${action.text.take(40)}\", submit=${action.submit}) -> ${if (ok) "ok" else "failed"}"
-                        }
-                        is PlannedStepAction.Scroll -> {
-                            VesperControlOverlayService.showStatus(appContext, "Scrolling ${action.direction.name.lowercase()}...")
-                            val ok = a11y.scroll(action.direction)
-                            lastActionFailed = !ok
-                            historyLog += "Step $step: scroll(${action.direction}) -> ${if (ok) "ok" else "failed"}"
-                        }
-                        is PlannedStepAction.Back -> {
-                            VesperControlOverlayService.showStatus(appContext, "Going back...")
-                            val ok = a11y.performGlobal(VesperAccessibilityService.GlobalKey.BACK)
-                            lastActionFailed = !ok
-                            historyLog += "Step $step: back"
-                        }
-                        is PlannedStepAction.Wait -> {
-                            VesperControlOverlayService.showStatus(appContext, "Waiting...")
-                            delay(action.ms.coerceIn(300L, 2_000L))
-                            lastActionFailed = false
-                            historyLog += "Step $step: wait"
-                        }
-                        is PlannedStepAction.Done -> {
-                            return@coroutineScope PhoneControlOutcome(
-                                handled = true,
-                                responseText = action.summary.ifBlank { "Completed task in $appName." }
+                            val resume = VesperControlOverlayService.requestHandover(
+                                context = appContext,
+                                title = "Secure Screen Detected",
+                                detail = "This screen hides content for privacy (PIN, OTP, or banking). Please complete this step yourself, then tap Resume.",
+                                isSecureScreen = true
                             )
+                            if (!resume || stopRequested) {
+                                return PhoneControlOutcome(true, "Task cancelled at secure screen.")
+                            }
+                            onStateChanged(AutomationState.RUNNING)
+                            pushSummary(recentSummaries, "S$step: user handled secure screen")
+                            a11y.waitForUiSettle(null, minWaitMs = 500L, maxWaitMs = 2500L)
+                            continue
+                        }
+                        ScreenCaptureResult.Throttled, is ScreenCaptureResult.Unavailable -> {
+                            // Proceed safely with accessibility node tree.
                         }
                     }
-
-                    delay(850L)
                 }
 
-                PhoneControlOutcome(true, "Reached max $MAX_STEPS steps in $appName. Please review the screen.")
+                val action = askAiForNextStep(
+                    goal = goal,
+                    perception = perception,
+                    step = step,
+                    workingMemory = workingMemory,
+                    recentSummaries = recentSummaries.toList(),
+                    stuckRepeatCount = consecutiveSameScreenCount,
+                    screenshotAttachment = screenshotAttachment,
+                    router = router,
+                    candidates = plannerCandidates,
+                    resolveApiKey = resolveApiKey
+                )
+
+                if (action == null) {
+                    consecutiveFailures++
+                    val err = "Planner returned an invalid action format."
+                    onTraceStep(DiagnosticTraceEntry(step = step, action = "planner_error", detail = err, success = false))
+                    if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                        return PhoneControlOutcome(true, "Stopped after $MAX_CONSECUTIVE_FAILURES planner failures: $err")
+                    }
+                    pushSummary(recentSummaries, "S$step: invalid planner JSON")
+                    delay(450L)
+                    continue
+                }
+
+                if (stopRequested) {
+                    return PhoneControlOutcome(true, "Stopped phone control task.")
+                }
+
+                if (action.workingMemory.isNotBlank()) {
+                    workingMemory = action.workingMemory.take(240)
+                }
+
+                // Mandatory safety confirmation gate
+                val actionCheckText = buildActionCheckText(action)
+                if (action.sensitive || requiresConfirmation(actionCheckText, perception.jsonSnapshot)) {
+                    onStateChanged(AutomationState.AWAITING_CONFIRMATION)
+                    VesperControlOverlayService.showStatus(appContext, "Waiting for confirmation...")
+                    val detail = describeActionForUser(action, perception.packageName)
+                    val allowed = VesperControlOverlayService.requestConfirmation(
+                        context = appContext,
+                        title = "Confirm Sensitive Action",
+                        detail = detail
+                    )
+                    if (!allowed || stopRequested) {
+                        onTraceStep(DiagnosticTraceEntry(step = step, action = "confirmation", detail = "User cancelled sensitive action.", success = false))
+                        return PhoneControlOutcome(true, "Action cancelled for safety.")
+                    }
+                    onStateChanged(AutomationState.RUNNING)
+                }
+
+                val executionResult = executePlannedAction(
+                    a11y = a11y,
+                    action = action,
+                    step = step,
+                    recentSummaries = recentSummaries,
+                    onTraceStep = onTraceStep,
+                    onStateChanged = onStateChanged
+                )
+
+                if (executionResult.terminalOutcome != null) {
+                    return executionResult.terminalOutcome
+                }
+
+                if (executionResult.succeeded) {
+                    lastActionFailed = false
+                    consecutiveFailures = 0
+                } else {
+                    lastActionFailed = true
+                    consecutiveFailures++
+                    if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                        val reason = executionResult.detail.ifBlank { "Repeated UI action failures." }
+                        return PhoneControlOutcome(true, "Stopped after $MAX_CONSECUTIVE_FAILURES failures inside $appName: $reason")
+                    }
+                }
+
+                a11y.waitForUiSettle(
+                    targetPackage = null,
+                    minWaitMs = 420L,
+                    maxWaitMs = 3000L
+                )
             }
+
+            PhoneControlOutcome(true, "Reached max $MAX_STEPS steps in $appName. Please review the screen.")
         } catch (_: CancellationException) {
             PhoneControlOutcome(true, "Stopped phone control task.")
         } catch (e: Exception) {
-            PhoneControlOutcome(true, "Phone control paused: ${e.message ?: "unexpected error"}")
+            val msg = e.message ?: "unexpected error"
+            onTraceStep(DiagnosticTraceEntry(step = 0, action = "exception", detail = msg, success = false))
+            PhoneControlOutcome(true, "Phone control stopped: $msg")
         } finally {
             _isRunning.value = false
-            activeLoopJob = null
+            onStateChanged(AutomationState.IDLE)
             VesperControlOverlayService.hide(appContext)
             onAutomationPauseChanged(false)
         }
     }
 
+    private data class StepExecutionResult(
+        val succeeded: Boolean,
+        val detail: String,
+        val terminalOutcome: PhoneControlOutcome? = null
+    )
+
+    private suspend fun executePlannedAction(
+        a11y: VesperAccessibilityService,
+        action: PlannedStepAction,
+        step: Int,
+        recentSummaries: ArrayDeque<String>,
+        onTraceStep: (DiagnosticTraceEntry) -> Unit,
+        onStateChanged: (AutomationState) -> Unit
+    ): StepExecutionResult {
+        return when (action) {
+            is PlannedStepAction.OpenApp -> {
+                VesperControlOverlayService.showStatus(appContext, "Opening ${action.appName}...")
+                val res = PhoneControlTools.openApp(appContext, action.appName)
+                pushSummary(recentSummaries, "S$step: open_app(${action.appName}) -> ${if (res.success) "ok" else "fail"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "open_app", detail = "${action.appName}: ${res.message}", success = res.success))
+                StepExecutionResult(res.success, res.message)
+            }
+            is PlannedStepAction.TapNode -> {
+                VesperControlOverlayService.showStatus(appContext, "Tapping element #${action.index}...")
+                val ok = a11y.tapNode(action.index)
+                val detail = "node #${action.index} (${action.reason})"
+                pushSummary(recentSummaries, "S$step: tap_node(${action.index}) -> ${if (ok) "ok" else "fail"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "tap_node", detail = detail, success = ok))
+                StepExecutionResult(ok, detail)
+            }
+            is PlannedStepAction.TapQuery -> {
+                VesperControlOverlayService.showStatus(appContext, "Tapping ${action.query}...")
+                val ok = a11y.clickByTextOrId(action.query)
+                val detail = "\"${action.query}\" (${action.reason})"
+                pushSummary(recentSummaries, "S$step: tap(\"${action.query}\") -> ${if (ok) "ok" else "fail"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "tap_query", detail = detail, success = ok))
+                StepExecutionResult(ok, detail)
+            }
+            is PlannedStepAction.TapXY -> {
+                VesperControlOverlayService.showStatus(appContext, "Tapping (${action.x}, ${action.y})...")
+                val ok = a11y.tapXY(action.x, action.y)
+                val detail = "(${action.x},${action.y}) ${action.reason}"
+                pushSummary(recentSummaries, "S$step: tap_xy(${action.x},${action.y}) -> ${if (ok) "ok" else "fail"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "tap_xy", detail = detail, success = ok))
+                StepExecutionResult(ok, detail)
+            }
+            is PlannedStepAction.DoubleTapXY -> {
+                VesperControlOverlayService.showStatus(appContext, "Double tapping...")
+                val ok = a11y.doubleTapXY(action.x, action.y)
+                pushSummary(recentSummaries, "S$step: double_tap_xy(${action.x},${action.y}) -> ${if (ok) "ok" else "fail"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "double_tap_xy", detail = "(${action.x},${action.y})", success = ok))
+                StepExecutionResult(ok, "double_tap_xy(${action.x},${action.y})")
+            }
+            is PlannedStepAction.LongPressXY -> {
+                VesperControlOverlayService.showStatus(appContext, "Long pressing...")
+                val ok = a11y.longPressXY(action.x, action.y, action.durationMs)
+                pushSummary(recentSummaries, "S$step: long_press_xy(${action.x},${action.y}) -> ${if (ok) "ok" else "fail"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "long_press_xy", detail = "(${action.x},${action.y})", success = ok))
+                StepExecutionResult(ok, "long_press_xy(${action.x},${action.y})")
+            }
+            is PlannedStepAction.TypeText -> {
+                VesperControlOverlayService.showStatus(appContext, if (action.submit) "Typing & submitting..." else "Typing...")
+                val ok = a11y.typeText(action.text, clearFirst = false, submit = action.submit)
+                val detail = "\"${action.text.take(40)}\" submit=${action.submit}"
+                pushSummary(recentSummaries, "S$step: type_text -> ${if (ok) "ok" else "fail"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "type_text", detail = detail, success = ok))
+                StepExecutionResult(ok, detail)
+            }
+            is PlannedStepAction.ClearAndType -> {
+                VesperControlOverlayService.showStatus(appContext, if (action.submit) "Entering & searching..." else "Entering text...")
+                val ok = a11y.typeText(action.text, clearFirst = true, submit = action.submit)
+                val detail = "\"${action.text.take(40)}\" submit=${action.submit}"
+                pushSummary(recentSummaries, "S$step: clear_and_type -> ${if (ok) "ok" else "fail"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "clear_and_type", detail = detail, success = ok))
+                StepExecutionResult(ok, detail)
+            }
+            is PlannedStepAction.Scroll -> {
+                VesperControlOverlayService.showStatus(appContext, "Scrolling ${action.direction.name.lowercase()}...")
+                val ok = a11y.scroll(action.direction)
+                pushSummary(recentSummaries, "S$step: scroll(${action.direction}) -> ${if (ok) "ok" else "fail"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "scroll", detail = action.direction.name, success = ok))
+                StepExecutionResult(ok, "scroll(${action.direction})")
+            }
+            is PlannedStepAction.Swipe -> {
+                VesperControlOverlayService.showStatus(appContext, "Swiping...")
+                val ok = a11y.swipeNorm(action.startX, action.startY, action.endX, action.endY, action.durationMs)
+                pushSummary(recentSummaries, "S$step: swipe -> ${if (ok) "ok" else "fail"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "swipe", detail = "(${action.startX},${action.startY})->(${action.endX},${action.endY})", success = ok))
+                StepExecutionResult(ok, "swipe")
+            }
+            is PlannedStepAction.PressEnter -> {
+                VesperControlOverlayService.showStatus(appContext, "Submitting...")
+                val ok = a11y.pressEnter()
+                pushSummary(recentSummaries, "S$step: press_enter -> ${if (ok) "ok" else "fail"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "press_enter", detail = action.reason, success = ok))
+                StepExecutionResult(ok, "press_enter")
+            }
+            is PlannedStepAction.HideKeyboard -> {
+                val ok = a11y.hideKeyboard()
+                pushSummary(recentSummaries, "S$step: hide_keyboard -> ${if (ok) "ok" else "noop"}")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "hide_keyboard", detail = "dismiss IME", success = true))
+                StepExecutionResult(true, "hide_keyboard")
+            }
+            is PlannedStepAction.Back -> {
+                VesperControlOverlayService.showStatus(appContext, "Going back...")
+                val ok = a11y.performGlobal(VesperAccessibilityService.GlobalKey.BACK)
+                pushSummary(recentSummaries, "S$step: back")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "back", detail = action.reason, success = ok))
+                StepExecutionResult(ok, "back")
+            }
+            is PlannedStepAction.Home -> {
+                val ok = a11y.performGlobal(VesperAccessibilityService.GlobalKey.HOME)
+                pushSummary(recentSummaries, "S$step: home")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "home", detail = action.reason, success = ok))
+                StepExecutionResult(ok, "home")
+            }
+            is PlannedStepAction.Recents -> {
+                val ok = a11y.performGlobal(VesperAccessibilityService.GlobalKey.RECENTS)
+                pushSummary(recentSummaries, "S$step: recents")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "recents", detail = action.reason, success = ok))
+                StepExecutionResult(ok, "recents")
+            }
+            is PlannedStepAction.Wait -> {
+                VesperControlOverlayService.showStatus(appContext, "Waiting...")
+                delay(action.ms.coerceIn(250L, 2500L))
+                pushSummary(recentSummaries, "S$step: wait(${action.ms}ms)")
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "wait", detail = "${action.ms}ms", success = true))
+                StepExecutionResult(true, "wait")
+            }
+            is PlannedStepAction.AskUserHandover -> {
+                onStateChanged(AutomationState.PAUSED_HANDOVER)
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "handover", detail = action.message, success = true))
+                val resume = VesperControlOverlayService.requestHandover(
+                    context = appContext,
+                    title = "Action Needed",
+                    detail = action.message.ifBlank { "Please complete this step manually, then tap Resume." },
+                    isSecureScreen = false
+                )
+                if (!resume || stopRequested) {
+                    return StepExecutionResult(
+                        succeeded = false,
+                        detail = "Cancelled during handover.",
+                        terminalOutcome = PhoneControlOutcome(true, "Task cancelled during handover.")
+                    )
+                }
+                onStateChanged(AutomationState.RUNNING)
+                pushSummary(recentSummaries, "S$step: user completed handover")
+                StepExecutionResult(true, "handover resumed")
+            }
+            is PlannedStepAction.Done -> {
+                val summary = action.summary.ifBlank { "Completed the task." }
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "done", detail = summary, success = true))
+                StepExecutionResult(true, summary, PhoneControlOutcome(true, summary))
+            }
+            is PlannedStepAction.Fail -> {
+                val error = action.error.ifBlank { "Unable to complete the requested action." }
+                onTraceStep(DiagnosticTraceEntry(step = step, action = "fail", detail = error, success = false))
+                StepExecutionResult(false, error, PhoneControlOutcome(true, error))
+            }
+        }
+    }
+
     private suspend fun askAiForNextStep(
         goal: String,
-        screenJson: String,
+        perception: ScreenPerception,
         step: Int,
-        historyLog: List<String>,
+        workingMemory: String,
+        recentSummaries: List<String>,
         stuckRepeatCount: Int,
         screenshotAttachment: ChatAttachment?,
         router: ProviderRouter,
@@ -535,34 +618,84 @@ class PhoneControlEngine(
         resolveApiKey: (SavedProviderProfile) -> String
     ): PlannedStepAction? {
         val systemPrompt = """
-            You are VESPER's Android screen automation planner.
-            Return EXACTLY ONE valid JSON object (no markdown, no explanation) choosing the single next atomic action.
-            Allowed JSON shapes:
-            {"action":"tap","query":"visible text or id","reason":"short reason"}
-            {"action":"tap","x":540,"y":1200,"reason":"short reason"}
-            {"action":"type","text":"text to enter","submit":true,"reason":"short reason"}
-            {"action":"scroll","direction":"down|up|left|right","reason":"short reason"}
+            You are VESPER's autonomous Android screen planner.
+            Respond with EXACTLY ONE JSON object (no markdown fences, no commentary).
+            Every JSON object may include optional fields: "reason", "working_memory", "sensitive": true|false.
+            Allowed actions (coordinates are normalized 0..1000):
+            {"action":"open_app","app_name":"AppName"}
+            {"action":"tap_node","index":0}
+            {"action":"tap_xy","x":500,"y":500}
+            {"action":"double_tap_xy","x":500,"y":500}
+            {"action":"long_press_xy","x":500,"y":500,"duration_ms":700}
+            {"action":"type_text","text":"...","submit":false}
+            {"action":"clear_and_type","text":"...","submit":true}
+            {"action":"scroll","direction":"down|up|left|right"}
+            {"action":"swipe","start_x":500,"start_y":700,"end_x":500,"end_y":250,"duration_ms":320}
+            {"action":"press_enter"}
+            {"action":"hide_keyboard"}
             {"action":"back"}
+            {"action":"home"}
+            {"action":"recents"}
             {"action":"wait","ms":700}
-            {"action":"done","summary":"short result for user"}
-            Use "submit":true when typing into a search box or chat input that should submit immediately.
-            If a screenshot is attached, use visual coordinates (tap x,y) if node labels are missing.
+            {"action":"ask_user_handover","message":"Ask user for OTP/PIN/CAPTCHA/login"}
+            {"action":"done","summary":"Concise success message"}
+            {"action":"fail","error":"Exact reason task cannot proceed"}
+            Prefer tap_node using the [index] from the node list; use tap_xy only with screenshot coordinates.
+            Set "sensitive":true before Send, Pay, UPI, Delete, Uninstall, Purchase, Post, or Confirm Order.
         """.trimIndent()
 
         val userPrompt = buildString {
             appendLine("GOAL: $goal")
-            appendLine("STEP: $step of $MAX_STEPS")
+            appendLine("STEP: $step/$MAX_STEPS | CURRENT_APP: ${perception.packageName} | KEYBOARD_VISIBLE: ${perception.isKeyboardVisible}")
+            if (workingMemory.isNotBlank()) {
+                appendLine("WORKING_MEMORY: $workingMemory")
+            }
             if (stuckRepeatCount >= 2) {
-                appendLine("WARNING: Screen did not change for $stuckRepeatCount consecutive steps! Choose a completely different element, dismiss any popup, scroll, use submit=true, or go back.")
+                appendLine("STUCK_WARNING: Screen hash repeated $stuckRepeatCount times. Choose a different strategy: scroll, press_enter, hide_keyboard, tap_xy from screenshot, or back.")
             }
-            if (historyLog.isNotEmpty()) {
-                appendLine("RECENT ACTIONS:")
-                historyLog.takeLast(5).forEach { appendLine("- $it") }
+            if (recentSummaries.isNotEmpty()) {
+                appendLine("LAST_ACTIONS:")
+                recentSummaries.takeLast(4).forEach { appendLine("- $it") }
             }
-            appendLine("CURRENT SCREEN JSON:")
-            appendLine(screenJson.take(4500))
+            appendLine("NODES:")
+            appendLine(perception.compactText.take(4000))
         }
 
+        val rawReply = requestPlannerRaw(
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            attachment = screenshotAttachment,
+            router = router,
+            candidates = candidates,
+            resolveApiKey = resolveApiKey
+        )
+        parsePlannedActionJson(rawReply)?.let { return it }
+
+        // Exactly 1 silent format-repair retry on malformed output
+        val repairPrompt = """
+            Your previous response was not valid single-object action JSON:
+            ${rawReply.take(500)}
+            Output ONLY ONE valid JSON object matching the required action schema.
+        """.trimIndent()
+        val repairedReply = requestPlannerRaw(
+            systemPrompt = systemPrompt,
+            userPrompt = repairPrompt,
+            attachment = null,
+            router = router,
+            candidates = candidates,
+            resolveApiKey = resolveApiKey
+        )
+        return parsePlannedActionJson(repairedReply)
+    }
+
+    private suspend fun requestPlannerRaw(
+        systemPrompt: String,
+        userPrompt: String,
+        attachment: ChatAttachment?,
+        router: ProviderRouter,
+        candidates: List<SavedProviderProfile>,
+        resolveApiKey: (SavedProviderProfile) -> String
+    ): String {
         val buffer = StringBuilder()
         chatEngine.streamWithFailover(
             router = router,
@@ -570,21 +703,42 @@ class PhoneControlEngine(
             resolveApiKey = resolveApiKey,
             systemInstruction = systemPrompt,
             history = listOf(ChatMessage(role = ChatRole.USER, text = userPrompt)),
-            attachment = screenshotAttachment
+            attachment = attachment,
+            onToolCall = null
         ).collect { chunk -> buffer.append(chunk) }
+        return buffer.toString()
+    }
 
-        return parsePlannedActionJson(buffer.toString())
+    private fun pushSummary(queue: ArrayDeque<String>, entry: String) {
+        queue.addLast(entry)
+        while (queue.size > MAX_ROLLING_SUMMARIES) {
+            queue.removeFirst()
+        }
+    }
+
+    private fun buildActionCheckText(action: PlannedStepAction): String = when (action) {
+        is PlannedStepAction.TapQuery -> "${action.query} ${action.reason}"
+        is PlannedStepAction.TypeText -> "${action.text} ${action.reason}"
+        is PlannedStepAction.ClearAndType -> "${action.text} ${action.reason}"
+        else -> action.reason
+    }
+
+    private fun describeActionForUser(action: PlannedStepAction, pkg: String): String = when (action) {
+        is PlannedStepAction.TapNode -> "Tap element #${action.index} inside $pkg.\n${action.reason}".trim()
+        is PlannedStepAction.TapQuery -> "Tap \"${action.query}\" inside $pkg.\n${action.reason}".trim()
+        is PlannedStepAction.TapXY -> "Tap (${action.x}, ${action.y}) inside $pkg.\n${action.reason}".trim()
+        is PlannedStepAction.TypeText -> "Type \"${action.text.take(120)}\" inside $pkg.\n${action.reason}".trim()
+        is PlannedStepAction.ClearAndType -> "Enter \"${action.text.take(120)}\" inside $pkg.\n${action.reason}".trim()
+        else -> "Perform sensitive action (${action.reason.ifBlank { action::class.simpleName.orEmpty() }}) inside $pkg."
     }
 
     companion object {
-        const val MAX_STEPS = 12
-
-        private val NON_APP_WORDS = setOf(
-            "discussion", "topic", "conversation", "mind", "door", "window", "question", "file"
-        )
+        const val MAX_STEPS = 15
+        const val MAX_ROLLING_SUMMARIES = 4
+        const val MAX_CONSECUTIVE_FAILURES = 3
 
         private val BLOCKER_DISMISS_LABELS = listOf(
-            "Not now", "No thanks", "Skip", "Dismiss", "Close", "Cancel", "Later"
+            "Not now", "No thanks", "Skip", "Dismiss", "Close", "Cancel", "Later", "Maybe later"
         )
 
         private val SENSITIVE_KEYWORDS = listOf(
@@ -594,8 +748,27 @@ class PhoneControlEngine(
         )
 
         private val PAYMENT_SCREEN_KEYWORDS = listOf(
-            "upi pin", "enter pin", "pay now", "proceed to pay", "bank account", "card number", "cvv"
+            "upi pin", "enter pin", "pay now", "proceed to pay", "bank account", "card number", "cvv", "enter otp"
         )
+
+        /**
+         * Ensures the multi-step planner strictly uses fast text/multimodal chat candidates
+         * and never selects a WebSocket-only Live audio model.
+         */
+        fun filterPlannerCandidates(
+            router: ProviderRouter,
+            providers: List<SavedProviderProfile>
+        ): List<SavedProviderProfile> {
+            return router.buildChatCandidates(providers).filter { profile ->
+                if (profile.apiMode == ApiMode.DIRECT) {
+                    val chatModel = profile.resolveChatModel()
+                    chatModel.isNotBlank() && !AppConfig.isVoiceOnlyModel(profile.directProvider, chatModel)
+                } else {
+                    !profile.modelId.lowercase(Locale.ROOT).contains("realtime") &&
+                        !profile.modelId.lowercase(Locale.ROOT).contains("native-audio")
+                }
+            }
+        }
 
         fun parseOpenAndAct(raw: String): Pair<String, String>? {
             val match = Regex(
@@ -609,9 +782,9 @@ class PhoneControlEngine(
         }
 
         fun parseConnectivityCommand(lower: String): ConnectivityCommand? {
-            val hasActionVerb = Regex("""\b(turn|switch|toggle|enable|disable|activate|deactivate|connect|disconnect|open)\b""")
+            val hasActionVerb = Regex("""\b(turn|switch|toggle|enable|disable|activate|deactivate|connect|disconnect|open|karo|band|chalu|on|off)\b""")
                 .containsMatchIn(lower)
-            val isShorthandOnOff = Regex("""\b(wifi|wi-fi|hotspot|mobile data|cellular data)\s+(on|off)\b""")
+            val isShorthandOnOff = Regex("""\b(wifi|wi-fi|hotspot|mobile data|cellular data|bluetooth|location|gps)\s+(on|off|chalu|band)\b""")
                 .containsMatchIn(lower)
             if (!hasActionVerb && !isShorthandOnOff) return null
 
@@ -620,11 +793,13 @@ class PhoneControlEngine(
                 lower.contains("mobile data") || lower.contains("cellular data") ||
                     lower.contains("5g data") || lower.contains("4g data") -> ConnectivityTarget.MOBILE_DATA
                 lower.contains("wi-fi") || lower.contains("wifi") -> ConnectivityTarget.WIFI
+                lower.contains("bluetooth") -> ConnectivityTarget.BLUETOOTH
+                lower.contains("location") || lower.contains("gps") -> ConnectivityTarget.LOCATION
                 else -> return null
             }
 
-            val wantsOn = Regex("""\b(on|enable|activate|start|connect)\b""").containsMatchIn(lower)
-            val wantsOff = Regex("""\b(off|disable|deactivate|stop|disconnect)\b""").containsMatchIn(lower)
+            val wantsOn = Regex("""\b(on|enable|activate|start|connect|chalu)\b""").containsMatchIn(lower)
+            val wantsOff = Regex("""\b(off|disable|deactivate|stop|disconnect|band)\b""").containsMatchIn(lower)
             val turnOn = when {
                 wantsOn && !wantsOff -> true
                 wantsOff && !wantsOn -> false
@@ -633,10 +808,6 @@ class PhoneControlEngine(
             return ConnectivityCommand(target = target, turnOn = turnOn)
         }
 
-        /**
-         * Produces a deterministic normalized SHA-256 fingerprint of the foreground screen's UI nodes
-         * so the multi-step planner can detect stuck loops cleanly.
-         */
         fun computeScreenHash(screenJson: String): String {
             val canonical = try {
                 val root = JSONObject(screenJson)
@@ -659,30 +830,22 @@ class PhoneControlEngine(
             } catch (_: Exception) {
                 screenJson.trim()
             }
-
             val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
             return digest.joinToString("") { "%02x".format(it) }
         }
 
-        /**
-         * Returns true when the foreground screen has fewer than 3 interactive nodes OR
-         * at least 75% of clickable nodes lack both visible text and contentDescription.
-         */
         fun isScreenSparseOrUnlabeled(screenJson: String): Boolean {
             return try {
                 val root = JSONObject(screenJson)
                 val nodes = root.optJSONArray("nodes") ?: return true
                 if (nodes.length() < 3) return true
-
                 var clickableCount = 0
                 var unlabeledClickableCount = 0
                 for (i in 0 until nodes.length()) {
                     val n = nodes.optJSONObject(i) ?: continue
                     if (n.optBoolean("click", false)) {
                         clickableCount++
-                        val text = n.optString("text").trim()
-                        val desc = n.optString("desc").trim()
-                        if (text.isEmpty() && desc.isEmpty()) {
+                        if (n.optString("text").trim().isEmpty() && n.optString("desc").trim().isEmpty()) {
                             unlabeledClickableCount++
                         }
                     }
@@ -693,48 +856,174 @@ class PhoneControlEngine(
             }
         }
 
-        /**
-         * Mandatory safety guardrail: returns true for any sensitive or irreversible action
-         * (messages, emails, payments/UPI, deletes, calls, or critical settings).
-         */
         fun requiresConfirmation(actionDescription: String, screenSnapshot: String = ""): Boolean {
-            val actionLower = actionDescription.lowercase(Locale.US)
+            val actionLower = actionDescription.lowercase(Locale.ROOT)
             if (SENSITIVE_KEYWORDS.any { actionLower.contains(it) }) return true
-            val screenLower = screenSnapshot.lowercase(Locale.US)
+            val screenLower = screenSnapshot.lowercase(Locale.ROOT)
             return PAYMENT_SCREEN_KEYWORDS.any { screenLower.contains(it) }
         }
 
+        /**
+         * Strips markdown code fences and extracts the first balanced `{ ... }` JSON object
+         * (handling nested braces and escaped quotes properly).
+         */
+        fun extractBalancedJsonObject(raw: String): String? {
+            val cleaned = raw
+                .replace(Regex("```(?:json)?", RegexOption.IGNORE_CASE), "")
+                .replace("```", "")
+                .trim()
+            val start = cleaned.indexOf('{')
+            if (start == -1) return null
+
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for (i in start until cleaned.length) {
+                val ch = cleaned[i]
+                if (escaped) {
+                    escaped = false
+                    continue
+                }
+                if (ch == '\\' && inString) {
+                    escaped = true
+                    continue
+                }
+                if (ch == '"') {
+                    inString = !inString
+                    continue
+                }
+                if (!inString) {
+                    if (ch == '{') depth++
+                    else if (ch == '}') {
+                        depth--
+                        if (depth == 0) {
+                            return cleaned.substring(start, i + 1)
+                        }
+                    }
+                }
+            }
+            return null
+        }
+
         fun parsePlannedActionJson(rawReply: String): PlannedStepAction? {
-            val start = rawReply.indexOf('{')
-            val end = rawReply.lastIndexOf('}')
-            if (start == -1 || end <= start) return null
-            val jsonSlice = rawReply.substring(start, end + 1)
+            val jsonSlice = extractBalancedJsonObject(rawReply) ?: return null
             return try {
                 val obj = JSONObject(jsonSlice)
-                when (obj.optString("action").lowercase(Locale.US)) {
-                    "tap", "click" -> PlannedStepAction.Tap(
-                        query = obj.optString("query").takeIf { it.isNotBlank() },
-                        x = if (obj.has("x")) obj.optDouble("x").toFloat() else null,
-                        y = if (obj.has("y")) obj.optDouble("y").toFloat() else null,
-                        reason = obj.optString("reason")
-                    )
-                    "type", "input" -> PlannedStepAction.Type(
+                val reason = obj.optString("reason")
+                val wm = obj.optString("working_memory")
+                val sensitive = obj.optBoolean("sensitive", false)
+                when (obj.optString("action").trim().lowercase(Locale.ROOT)) {
+                    "open_app" -> {
+                        val app = obj.optString("app_name").ifBlank { obj.optString("app") }.trim()
+                        if (app.isEmpty()) null else PlannedStepAction.OpenApp(app, reason, wm, sensitive)
+                    }
+                    "tap_node" -> {
+                        if (!obj.has("index") && !obj.has("node_index")) null
+                        else PlannedStepAction.TapNode(
+                            index = if (obj.has("index")) obj.optInt("index") else obj.optInt("node_index"),
+                            reason = reason,
+                            workingMemory = wm,
+                            sensitive = sensitive
+                        )
+                    }
+                    "tap_xy" -> {
+                        if (!obj.has("x") || !obj.has("y")) null
+                        else PlannedStepAction.TapXY(
+                            x = obj.optInt("x").coerceIn(0, 1000),
+                            y = obj.optInt("y").coerceIn(0, 1000),
+                            reason = reason,
+                            workingMemory = wm,
+                            sensitive = sensitive
+                        )
+                    }
+                    "tap", "click" -> when {
+                        obj.has("index") -> PlannedStepAction.TapNode(obj.optInt("index"), reason, wm, sensitive)
+                        obj.optString("query").isNotBlank() -> PlannedStepAction.TapQuery(obj.optString("query"), reason, wm, sensitive)
+                        obj.has("x") && obj.has("y") -> PlannedStepAction.TapXY(
+                            obj.optInt("x").coerceIn(0, 1000),
+                            obj.optInt("y").coerceIn(0, 1000),
+                            reason, wm, sensitive
+                        )
+                        else -> null
+                    }
+                    "double_tap_xy" -> {
+                        if (!obj.has("x") || !obj.has("y")) null
+                        else PlannedStepAction.DoubleTapXY(
+                            x = obj.optInt("x").coerceIn(0, 1000),
+                            y = obj.optInt("y").coerceIn(0, 1000),
+                            reason = reason,
+                            workingMemory = wm,
+                            sensitive = sensitive
+                        )
+                    }
+                    "long_press_xy" -> {
+                        if (!obj.has("x") || !obj.has("y")) null
+                        else PlannedStepAction.LongPressXY(
+                            x = obj.optInt("x").coerceIn(0, 1000),
+                            y = obj.optInt("y").coerceIn(0, 1000),
+                            durationMs = obj.optLong("duration_ms", 700L).coerceIn(500L, 2000L),
+                            reason = reason,
+                            workingMemory = wm,
+                            sensitive = sensitive
+                        )
+                    }
+                    "type_text", "type", "input" -> PlannedStepAction.TypeText(
                         text = obj.optString("text"),
                         submit = obj.optBoolean("submit", false),
-                        reason = obj.optString("reason")
+                        reason = reason,
+                        workingMemory = wm,
+                        sensitive = sensitive
+                    )
+                    "clear_and_type" -> PlannedStepAction.ClearAndType(
+                        text = obj.optString("text"),
+                        submit = obj.optBoolean("submit", false),
+                        reason = reason,
+                        workingMemory = wm,
+                        sensitive = sensitive
                     )
                     "scroll" -> {
-                        val dir = when (obj.optString("direction").lowercase(Locale.US)) {
+                        val dir = when (obj.optString("direction").lowercase(Locale.ROOT)) {
                             "up" -> VesperAccessibilityService.ScrollDirection.UP
                             "left" -> VesperAccessibilityService.ScrollDirection.LEFT
                             "right" -> VesperAccessibilityService.ScrollDirection.RIGHT
                             else -> VesperAccessibilityService.ScrollDirection.DOWN
                         }
-                        PlannedStepAction.Scroll(dir, obj.optString("reason"))
+                        PlannedStepAction.Scroll(dir, reason, wm, sensitive)
                     }
-                    "back" -> PlannedStepAction.Back
-                    "wait" -> PlannedStepAction.Wait(obj.optLong("ms", 700L))
-                    "done" -> PlannedStepAction.Done(obj.optString("summary", "Done."))
+                    "swipe" -> PlannedStepAction.Swipe(
+                        startX = obj.optInt("start_x", 500).coerceIn(0, 1000),
+                        startY = obj.optInt("start_y", 720).coerceIn(0, 1000),
+                        endX = obj.optInt("end_x", 500).coerceIn(0, 1000),
+                        endY = obj.optInt("end_y", 280).coerceIn(0, 1000),
+                        durationMs = obj.optLong("duration_ms", 320L).coerceIn(80L, 1200L),
+                        reason = reason,
+                        workingMemory = wm,
+                        sensitive = sensitive
+                    )
+                    "press_enter" -> PlannedStepAction.PressEnter(reason, wm, sensitive)
+                    "hide_keyboard" -> PlannedStepAction.HideKeyboard(reason, wm, sensitive)
+                    "back" -> PlannedStepAction.Back(reason, wm, sensitive)
+                    "home" -> PlannedStepAction.Home(reason, wm, sensitive)
+                    "recents" -> PlannedStepAction.Recents(reason, wm, sensitive)
+                    "wait" -> PlannedStepAction.Wait(obj.optLong("ms", 700L).coerceIn(250L, 2500L), reason, wm, sensitive)
+                    "ask_user_handover" -> PlannedStepAction.AskUserHandover(
+                        message = obj.optString("message").ifBlank { reason },
+                        reason = reason,
+                        workingMemory = wm,
+                        sensitive = sensitive
+                    )
+                    "done" -> PlannedStepAction.Done(
+                        summary = obj.optString("summary", "Done."),
+                        reason = reason,
+                        workingMemory = wm,
+                        sensitive = sensitive
+                    )
+                    "fail" -> PlannedStepAction.Fail(
+                        error = obj.optString("error").ifBlank { reason.ifBlank { "Task failed." } },
+                        reason = reason,
+                        workingMemory = wm,
+                        sensitive = sensitive
+                    )
                     else -> null
                 }
             } catch (_: Exception) {

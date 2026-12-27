@@ -9,6 +9,10 @@ import com.vesper.assistant.core.config.ProviderHttpException
 import com.vesper.assistant.core.config.ProviderRouter
 import com.vesper.assistant.core.config.SavedProviderProfile
 import com.vesper.assistant.core.config.VoiceProvider
+import com.vesper.assistant.core.phone_control.PhoneControlEngine
+import com.vesper.assistant.core.phone_control.ToolCallRequest
+import com.vesper.assistant.core.phone_control.ToolCallResult
+import com.vesper.assistant.core.phone_control.VesperToolRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -30,11 +34,13 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Multi-provider real-time SSE streaming chat client supporting:
+ * Multi-provider real-time SSE streaming chat client with native tool-calling support:
  * - Direct API: Google Gemini, OpenAI, Anthropic, OpenRouter (with 429/503 retry + fallback routing)
  * - Custom API: OpenAI Compatible, Google Gemini, Anthropic Claude, Ollama (Local), Auto Detect
  *   with optional empty API keys, custom headers, configurable timeout (15–60s), multimodal image/text
  *   attachments, and automatic non-streaming JSON fallback.
+ * - Native tool calls (`tools` declarations) for Gemini, OpenAI, and Anthropic PLUS single-turn
+ *   JSON tool fallback (`{"vesper_tool":"...","arguments":{...}}`) for third-party REST models.
  */
 class ChatEngine {
 
@@ -62,6 +68,12 @@ class ChatEngine {
         activeCall.getAndSet(null)?.cancel()
     }
 
+    private data class StreamingTurnResult(
+        val textEmitted: Boolean,
+        val fullText: String,
+        val nativeToolCalls: List<ToolCallRequest>
+    )
+
     fun streamReply(
         provider: VoiceProvider,
         apiMode: ApiMode,
@@ -72,7 +84,8 @@ class ChatEngine {
         systemInstruction: String,
         history: List<ChatMessage>,
         attachment: ChatAttachment?,
-        allowInternalRetry: Boolean = true
+        allowInternalRetry: Boolean = true,
+        onToolCall: (suspend (ToolCallRequest) -> ToolCallResult)? = null
     ): Flow<String> = flow {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
@@ -128,7 +141,8 @@ class ChatEngine {
                     systemInstruction = systemInstruction,
                     history = history,
                     attachment = attachment,
-                    customHeaders = headers
+                    customHeaders = headers,
+                    includeTools = onToolCall != null
                 )
 
                 cancelActive()
@@ -136,7 +150,7 @@ class ChatEngine {
                 activeCall.set(call)
 
                 try {
-                    call.execute().use { response ->
+                    val result = call.execute().use { response ->
                         if (!response.isSuccessful) {
                             val code = response.code
                             val errorBody = response.body?.string().orEmpty()
@@ -154,21 +168,46 @@ class ChatEngine {
                             if (allowInternalRetry && retryable && !emittedAnything) {
                                 if (attempt < maxAttemptsForModel) {
                                     delay(750)
-                                    continue
+                                    return@use null
                                 } else {
-                                    continue@outer
+                                    throw lastError!!
                                 }
                             } else {
                                 throw lastError!!
                             }
                         }
 
-                        readResponseBody(protocol, response.header("Content-Type").orEmpty(), response.body?.byteStream()) { chunk ->
+                        readResponseBody(
+                            protocol = protocol,
+                            contentType = response.header("Content-Type").orEmpty(),
+                            byteStream = response.body?.byteStream(),
+                            bufferForToolFallback = onToolCall != null
+                        ) { chunk ->
                             emittedAnything = true
                             emit(chunk)
                         }
-                        return@flow
                     }
+
+                    if (result == null) {
+                        continue
+                    }
+
+                    if (onToolCall != null) {
+                        val toolToRun = result.nativeToolCalls.firstOrNull()
+                            ?: parseFallbackToolCallJson(result.fullText)
+                        if (toolToRun != null) {
+                            val toolResult = onToolCall(toolToRun)
+                            if (!emittedAnything && toolResult.resultText.isNotBlank()) {
+                                emittedAnything = true
+                                emit(toolResult.resultText)
+                            }
+                            return@flow
+                        } else if (!emittedAnything && result.fullText.isNotBlank()) {
+                            emittedAnything = true
+                            emit(result.fullText)
+                        }
+                    }
+                    return@flow
                 } catch (e: SocketTimeoutException) {
                     lastError = IllegalStateException("Request timed out after 20 seconds. Tap Retry to try again.")
                     if (!emittedAnything && attempt < maxAttemptsForModel) {
@@ -185,6 +224,7 @@ class ChatEngine {
                         continue
                     }
                     if (idx == candidates.lastIndex) throw e
+                    continue@outer
                 } finally {
                     activeCall.compareAndSet(call, null)
                 }
@@ -194,11 +234,6 @@ class ChatEngine {
         throw (lastError ?: IllegalStateException("Unable to reach ${provider.displayName}. Please retry."))
     }.flowOn(Dispatchers.IO)
 
-    /**
-     * Universal streaming chat client for Custom API / Third-Party providers:
-     * OpenRouter, Groq, DeepSeek, Together, Fireworks, xAI, Mistral, Perplexity, LM Studio, Ollama, Gemini & Anthropic proxies.
-     * Supports empty API keys, custom headers, configurable timeouts, and non-streaming JSON fallback.
-     */
     fun streamCustomReply(
         baseUrl: String,
         apiKey: String,
@@ -209,7 +244,8 @@ class ChatEngine {
         systemInstruction: String,
         history: List<ChatMessage>,
         attachment: ChatAttachment? = null,
-        allowInternalRetry: Boolean = true
+        allowInternalRetry: Boolean = true,
+        onToolCall: (suspend (ToolCallRequest) -> ToolCallResult)? = null
     ): Flow<String> = flow {
         val cleanBase = CustomApiProtocol.normalizeBaseUrl(baseUrl)
         if (cleanBase.isEmpty()) {
@@ -234,7 +270,8 @@ class ChatEngine {
             systemInstruction = systemInstruction,
             history = history,
             attachment = attachment,
-            customHeaders = customHeaders
+            customHeaders = customHeaders,
+            includeTools = onToolCall != null && resolvedProtocol != CustomApiProtocol.OLLAMA_LOCAL
         )
 
         var lastError: Exception? = null
@@ -245,7 +282,7 @@ class ChatEngine {
             val call = client.newCall(request)
             activeCall.set(call)
             try {
-                call.execute().use { response ->
+                val result = call.execute().use { response ->
                     if (!response.isSuccessful) {
                         val code = response.code
                         val errorBody = response.body?.string().orEmpty()
@@ -261,7 +298,7 @@ class ChatEngine {
                         lastError = ProviderHttpException(code, msg)
                         if (allowInternalRetry && (code == 429 || code == 503) && attempt == 1 && !emittedAnything) {
                             delay(700)
-                            continue
+                            return@use null
                         }
                         throw lastError!!
                     }
@@ -269,13 +306,32 @@ class ChatEngine {
                     readResponseBody(
                         protocol = resolvedProtocol,
                         contentType = response.header("Content-Type").orEmpty(),
-                        byteStream = response.body?.byteStream()
+                        byteStream = response.body?.byteStream(),
+                        bufferForToolFallback = onToolCall != null
                     ) { chunk ->
                         emittedAnything = true
                         emit(chunk)
                     }
-                    return@flow
                 }
+
+                if (result == null) continue
+
+                if (onToolCall != null) {
+                    val toolToRun = result.nativeToolCalls.firstOrNull()
+                        ?: parseFallbackToolCallJson(result.fullText)
+                    if (toolToRun != null) {
+                        val toolResult = onToolCall(toolToRun)
+                        if (!emittedAnything && toolResult.resultText.isNotBlank()) {
+                            emittedAnything = true
+                            emit(toolResult.resultText)
+                        }
+                        return@flow
+                    } else if (!emittedAnything && result.fullText.isNotBlank()) {
+                        emittedAnything = true
+                        emit(result.fullText)
+                    }
+                }
+                return@flow
             } catch (e: SocketTimeoutException) {
                 lastError = IllegalStateException("Request timed out after ${clampedTimeout}s. Tap Retry to try again.")
                 if (allowInternalRetry && !emittedAnything && attempt == 1) {
@@ -293,12 +349,6 @@ class ChatEngine {
         throw (lastError ?: IllegalStateException("Unable to reach Custom API endpoint."))
     }.flowOn(Dispatchers.IO)
 
-    /**
-     * Seamless multi-provider priority failover streaming flow.
-     * Tries candidates strictly in order (Priority 1 -> Priority 2 -> Priority 3 -> unpinned fallbacks).
-     * Marks exhausted/failing providers on a 2-minute cooldown inside [router] and immediately
-     * continues the exact same conversation request on the next priority provider.
-     */
     fun streamWithFailover(
         router: ProviderRouter,
         candidates: List<SavedProviderProfile>,
@@ -306,7 +356,8 @@ class ChatEngine {
         systemInstruction: String,
         history: List<ChatMessage>,
         attachment: ChatAttachment? = null,
-        onProviderSwitched: (profile: SavedProviderProfile, isFailover: Boolean) -> Unit = { _, _ -> }
+        onProviderSwitched: (profile: SavedProviderProfile, isFailover: Boolean) -> Unit = { _, _ -> },
+        onToolCall: (suspend (ToolCallRequest) -> ToolCallResult)? = null
     ): Flow<String> = flow {
         if (candidates.isEmpty()) {
             throw ProviderChainExhaustedException("Add and enable at least one provider in AI Provider to start chatting.")
@@ -337,7 +388,8 @@ class ChatEngine {
                         systemInstruction = systemInstruction,
                         history = history,
                         attachment = attachment,
-                        allowInternalRetry = !hasMultiple
+                        allowInternalRetry = !hasMultiple,
+                        onToolCall = onToolCall
                     )
                 } else {
                     streamReply(
@@ -350,7 +402,8 @@ class ChatEngine {
                         systemInstruction = systemInstruction,
                         history = history,
                         attachment = attachment,
-                        allowInternalRetry = !hasMultiple
+                        allowInternalRetry = !hasMultiple,
+                        onToolCall = onToolCall
                     )
                 }
 
@@ -392,28 +445,63 @@ class ChatEngine {
         protocol: CustomApiProtocol,
         contentType: String,
         byteStream: java.io.InputStream?,
+        bufferForToolFallback: Boolean,
         onChunk: suspend (String) -> Unit
-    ) {
+    ): StreamingTurnResult {
         val stream = byteStream ?: throw IllegalStateException("Empty response from API.")
         val isExplicitJson = contentType.contains("application/json", ignoreCase = true) &&
             !contentType.contains("text/event-stream", ignoreCase = true)
 
-        if (isExplicitJson && protocol != CustomApiProtocol.OLLAMA_LOCAL) {
-            val fullText = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val text = extractNonStreamingText(protocol, fullText)
-            if (text.isNotEmpty()) {
-                onChunk(text)
+        val collectedText = StringBuilder()
+        val nativeToolCalls = mutableListOf<ToolCallRequest>()
+
+        // OpenAI streaming tool_calls accumulator (index -> Pair<id/name, argsBuilder>)
+        val openAiToolAccum = mutableMapOf<Int, Triple<String, String, StringBuilder>>()
+        // Anthropic streaming tool_use accumulator
+        var activeAnthropicToolId = ""
+        var activeAnthropicToolName = ""
+        val activeAnthropicToolArgs = StringBuilder()
+
+        var emittedAny = false
+        var decidedStreamText = !bufferForToolFallback
+
+        suspend fun emitOrBuffer(chunk: String) {
+            if (chunk.isEmpty()) return
+            collectedText.append(chunk)
+            if (!decidedStreamText) {
+                val trimmedStart = collectedText.toString().trimStart()
+                // If response starts like JSON tool fallback, hold briefly so raw JSON doesn't flash in UI.
+                if (trimmedStart.startsWith("{") || trimmedStart.startsWith("```")) {
+                    if (collectedText.length < 1200) return
+                }
+                decidedStreamText = true
+                emittedAny = true
+                onChunk(collectedText.toString())
             } else {
-                val err = parseErrorMessage(fullText)
-                if (!err.isNullOrBlank()) throw IllegalStateException(err)
+                emittedAny = true
+                onChunk(chunk)
             }
-            return
         }
 
-        // Streaming reader supporting SSE ("data: ...") AND Ollama NDJSON lines + raw JSON fallback
+        if (isExplicitJson && protocol != CustomApiProtocol.OLLAMA_LOCAL) {
+            val fullRaw = stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            nativeToolCalls += extractNonStreamingToolCalls(protocol, fullRaw)
+            val text = extractNonStreamingText(protocol, fullRaw)
+            if (text.isNotEmpty()) {
+                collectedText.append(text)
+                if (!bufferForToolFallback) {
+                    emittedAny = true
+                    onChunk(text)
+                }
+            } else if (nativeToolCalls.isEmpty()) {
+                val err = parseErrorMessage(fullRaw)
+                if (!err.isNullOrBlank()) throw IllegalStateException(err)
+            }
+            return StreamingTurnResult(emittedAny, collectedText.toString(), nativeToolCalls)
+        }
+
         BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
             val rawFallback = StringBuilder()
-            var emitted = false
             var line: String?
             while (reader.readLine().also { line = it } != null) {
                 val current = line ?: continue
@@ -422,31 +510,191 @@ class ChatEngine {
 
                 if (protocol == CustomApiProtocol.OLLAMA_LOCAL && !trimmed.startsWith("data:")) {
                     val delta = extractOllamaDelta(trimmed)
-                    if (!delta.isNullOrEmpty()) {
-                        emitted = true
-                        onChunk(delta)
-                    }
+                    if (!delta.isNullOrEmpty()) emitOrBuffer(delta)
                     continue
                 }
 
                 if (trimmed.startsWith("data:")) {
                     val payload = trimmed.removePrefix("data:").trim()
                     if (payload.isEmpty() || payload == "[DONE]") continue
-                    val delta = extractSseDelta(protocol, payload)
-                    if (!delta.isNullOrEmpty()) {
-                        emitted = true
-                        onChunk(delta)
+                    val obj = try { JSONObject(payload) } catch (_: Exception) { null } ?: continue
+
+                    when (protocol) {
+                        CustomApiProtocol.GOOGLE_GEMINI -> {
+                            val parts = obj.optJSONArray("candidates")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("content")
+                                ?.optJSONArray("parts")
+                            if (parts != null) {
+                                for (i in 0 until parts.length()) {
+                                    val part = parts.optJSONObject(i) ?: continue
+                                    part.optJSONObject("functionCall")?.let { fc ->
+                                        val name = fc.optString("name").trim()
+                                        if (name.isNotEmpty()) {
+                                            nativeToolCalls += ToolCallRequest(
+                                                callId = "gem_${nativeToolCalls.size}",
+                                                name = name,
+                                                argumentsJson = fc.optJSONObject("args")?.toString() ?: "{}"
+                                            )
+                                        }
+                                    }
+                                    val t = part.optString("text")
+                                    if (t.isNotEmpty()) emitOrBuffer(t)
+                                }
+                            }
+                        }
+                        CustomApiProtocol.ANTHROPIC_CLAUDE -> {
+                            val type = obj.optString("type")
+                            if (type == "content_block_start") {
+                                val block = obj.optJSONObject("content_block")
+                                if (block?.optString("type") == "tool_use") {
+                                    activeAnthropicToolId = block.optString("id").ifBlank { "anth_${nativeToolCalls.size}" }
+                                    activeAnthropicToolName = block.optString("name").trim()
+                                    activeAnthropicToolArgs.setLength(0)
+                                }
+                            } else if (type == "content_block_delta") {
+                                val deltaObj = obj.optJSONObject("delta")
+                                when (deltaObj?.optString("type")) {
+                                    "input_json_delta" -> activeAnthropicToolArgs.append(deltaObj.optString("partial_json"))
+                                    else -> {
+                                        val text = deltaObj?.optString("text").orEmpty()
+                                        if (text.isNotEmpty()) emitOrBuffer(text)
+                                    }
+                                }
+                            } else if (type == "content_block_stop" && activeAnthropicToolName.isNotEmpty()) {
+                                nativeToolCalls += ToolCallRequest(
+                                    callId = activeAnthropicToolId,
+                                    name = activeAnthropicToolName,
+                                    argumentsJson = activeAnthropicToolArgs.toString().ifBlank { "{}" }
+                                )
+                                activeAnthropicToolName = ""
+                                activeAnthropicToolArgs.setLength(0)
+                            }
+                        }
+                        CustomApiProtocol.OLLAMA_LOCAL -> {
+                            extractOllamaDelta(payload)?.let { emitOrBuffer(it) }
+                        }
+                        CustomApiProtocol.OPENAI_COMPATIBLE, CustomApiProtocol.AUTO_DETECT -> {
+                            val deltaObj = obj.optJSONArray("choices")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("delta")
+                            deltaObj?.optJSONArray("tool_calls")?.let { tcArr ->
+                                for (i in 0 until tcArr.length()) {
+                                    val tc = tcArr.optJSONObject(i) ?: continue
+                                    val idx = tc.optInt("index", i)
+                                    val id = tc.optString("id")
+                                    val fn = tc.optJSONObject("function")
+                                    val fnName = fn?.optString("name").orEmpty()
+                                    val fnArgs = fn?.optString("arguments").orEmpty()
+                                    val prev = openAiToolAccum[idx]
+                                    val mergedId = id.ifBlank { prev?.first ?: "oai_$idx" }
+                                    val mergedName = fnName.ifBlank { prev?.second.orEmpty() }
+                                    val sb = prev?.third ?: StringBuilder()
+                                    sb.append(fnArgs)
+                                    openAiToolAccum[idx] = Triple(mergedId, mergedName, sb)
+                                }
+                            }
+                            val text = deltaObj?.optString("content").orEmpty()
+                            if (text.isNotEmpty()) emitOrBuffer(text)
+                        }
                     }
-                } else if (!emitted) {
+                } else if (collectedText.isEmpty()) {
                     rawFallback.append(current)
                 }
             }
 
-            if (!emitted && rawFallback.isNotEmpty()) {
-                val fallbackText = extractNonStreamingText(protocol, rawFallback.toString())
-                if (fallbackText.isNotEmpty()) onChunk(fallbackText)
+            if (openAiToolAccum.isNotEmpty()) {
+                openAiToolAccum.entries.sortedBy { it.key }.forEach { (_, triple) ->
+                    if (triple.second.isNotBlank()) {
+                        nativeToolCalls += ToolCallRequest(
+                            callId = triple.first,
+                            name = triple.second,
+                            argumentsJson = triple.third.toString().ifBlank { "{}" }
+                        )
+                    }
+                }
+            }
+
+            if (collectedText.isEmpty() && nativeToolCalls.isEmpty() && rawFallback.isNotEmpty()) {
+                val rawStr = rawFallback.toString()
+                nativeToolCalls += extractNonStreamingToolCalls(protocol, rawStr)
+                val fallbackText = extractNonStreamingText(protocol, rawStr)
+                if (fallbackText.isNotEmpty()) {
+                    collectedText.append(fallbackText)
+                    if (!bufferForToolFallback) {
+                        emittedAny = true
+                        onChunk(fallbackText)
+                    }
+                }
             }
         }
+
+        return StreamingTurnResult(emittedAny, collectedText.toString(), nativeToolCalls)
+    }
+
+    private fun extractNonStreamingToolCalls(protocol: CustomApiProtocol, rawJson: String): List<ToolCallRequest> {
+        val result = mutableListOf<ToolCallRequest>()
+        try {
+            val obj = JSONObject(rawJson)
+            when (protocol) {
+                CustomApiProtocol.GOOGLE_GEMINI -> {
+                    val parts = obj.optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                    if (parts != null) {
+                        for (i in 0 until parts.length()) {
+                            val fc = parts.optJSONObject(i)?.optJSONObject("functionCall") ?: continue
+                            val name = fc.optString("name").trim()
+                            if (name.isNotEmpty()) {
+                                result += ToolCallRequest("gem_$i", name, fc.optJSONObject("args")?.toString() ?: "{}")
+                            }
+                        }
+                    }
+                }
+                CustomApiProtocol.ANTHROPIC_CLAUDE -> {
+                    val content = obj.optJSONArray("content")
+                    if (content != null) {
+                        for (i in 0 until content.length()) {
+                            val b = content.optJSONObject(i) ?: continue
+                            if (b.optString("type") == "tool_use") {
+                                val name = b.optString("name").trim()
+                                if (name.isNotEmpty()) {
+                                    result += ToolCallRequest(
+                                        b.optString("id").ifBlank { "anth_$i" },
+                                        name,
+                                        b.optJSONObject("input")?.toString() ?: "{}"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                CustomApiProtocol.OPENAI_COMPATIBLE, CustomApiProtocol.AUTO_DETECT -> {
+                    val tcs = obj.optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("message")
+                        ?.optJSONArray("tool_calls")
+                    if (tcs != null) {
+                        for (i in 0 until tcs.length()) {
+                            val tc = tcs.optJSONObject(i) ?: continue
+                            val fn = tc.optJSONObject("function") ?: continue
+                            val name = fn.optString("name").trim()
+                            if (name.isNotEmpty()) {
+                                result += ToolCallRequest(
+                                    tc.optString("id").ifBlank { "oai_$i" },
+                                    name,
+                                    fn.optString("arguments").ifBlank { "{}" }
+                                )
+                            }
+                        }
+                    }
+                }
+                CustomApiProtocol.OLLAMA_LOCAL -> Unit
+            }
+        } catch (_: Exception) {
+        }
+        return result
     }
 
     private fun buildProtocolRequest(
@@ -457,43 +705,20 @@ class ChatEngine {
         systemInstruction: String,
         history: List<ChatMessage>,
         attachment: ChatAttachment?,
-        customHeaders: List<CustomHeader>
+        customHeaders: List<CustomHeader>,
+        includeTools: Boolean
     ): Request = when (protocol) {
         CustomApiProtocol.GOOGLE_GEMINI -> buildGeminiRequest(
-            baseUrl = baseUrl,
-            apiKey = apiKey,
-            model = model,
-            systemInstruction = systemInstruction,
-            history = history,
-            attachment = attachment,
-            customHeaders = customHeaders
+            baseUrl, apiKey, model, systemInstruction, history, attachment, customHeaders, includeTools
         )
         CustomApiProtocol.ANTHROPIC_CLAUDE -> buildAnthropicRequest(
-            baseUrl = baseUrl,
-            apiKey = apiKey,
-            model = model,
-            systemInstruction = systemInstruction,
-            history = history,
-            attachment = attachment,
-            customHeaders = customHeaders
+            baseUrl, apiKey, model, systemInstruction, history, attachment, customHeaders, includeTools
         )
         CustomApiProtocol.OLLAMA_LOCAL -> buildOllamaRequest(
-            baseUrl = baseUrl,
-            apiKey = apiKey,
-            model = model,
-            systemInstruction = systemInstruction,
-            history = history,
-            attachment = attachment,
-            customHeaders = customHeaders
+            baseUrl, apiKey, model, systemInstruction, history, attachment, customHeaders
         )
         CustomApiProtocol.OPENAI_COMPATIBLE, CustomApiProtocol.AUTO_DETECT -> buildOpenAiCompatibleRequest(
-            baseUrl = baseUrl,
-            apiKey = apiKey,
-            model = model,
-            systemInstruction = systemInstruction,
-            history = history,
-            attachment = attachment,
-            customHeaders = customHeaders
+            baseUrl, apiKey, model, systemInstruction, history, attachment, customHeaders, includeTools
         )
     }
 
@@ -504,7 +729,8 @@ class ChatEngine {
         systemInstruction: String,
         history: List<ChatMessage>,
         attachment: ChatAttachment?,
-        customHeaders: List<CustomHeader>
+        customHeaders: List<CustomHeader>,
+        includeTools: Boolean
     ): Request {
         val root = CustomApiProtocol.normalizeBaseUrl(baseUrl).removeSuffix("/v1beta").removeSuffix("/v1")
         val cleanModel = model.removePrefix("models/").ifBlank { VoiceProvider.GOOGLE_GEMINI.defaultChatModel }
@@ -551,6 +777,9 @@ class ChatEngine {
             put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction))))
             put("contents", contents)
             put("generationConfig", JSONObject().put("temperature", 0.7))
+            if (includeTools) {
+                put("tools", VesperToolRegistry.toGeminiToolsArray())
+            }
         }
 
         return applyCustomHeaders(
@@ -566,7 +795,8 @@ class ChatEngine {
         systemInstruction: String,
         history: List<ChatMessage>,
         attachment: ChatAttachment?,
-        customHeaders: List<CustomHeader>
+        customHeaders: List<CustomHeader>,
+        includeTools: Boolean
     ): Request {
         val v1Root = CustomApiProtocol.openAiV1Root(baseUrl)
         val messages = JSONArray()
@@ -608,6 +838,10 @@ class ChatEngine {
             put("model", model)
             put("stream", true)
             put("messages", messages)
+            if (includeTools) {
+                put("tools", VesperToolRegistry.toOpenAiChatToolsArray())
+                put("tool_choice", "auto")
+            }
         }
 
         val builder = Request.Builder()
@@ -626,7 +860,8 @@ class ChatEngine {
         systemInstruction: String,
         history: List<ChatMessage>,
         attachment: ChatAttachment?,
-        customHeaders: List<CustomHeader>
+        customHeaders: List<CustomHeader>,
+        includeTools: Boolean
     ): Request {
         val root = CustomApiProtocol.normalizeBaseUrl(baseUrl).removeSuffix("/v1")
         val messages = JSONArray()
@@ -670,6 +905,9 @@ class ChatEngine {
             put("stream", true)
             put("system", systemInstruction)
             put("messages", messages)
+            if (includeTools) {
+                put("tools", VesperToolRegistry.toAnthropicToolsArray())
+            }
         }
 
         val builder = Request.Builder()
@@ -751,41 +989,6 @@ class ChatEngine {
         null
     }
 
-    private fun extractSseDelta(protocol: CustomApiProtocol, jsonPayload: String): String? = try {
-        val obj = JSONObject(jsonPayload)
-        when (protocol) {
-            CustomApiProtocol.GOOGLE_GEMINI -> {
-                val parts = obj.optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                if (parts != null) {
-                    buildString {
-                        for (i in 0 until parts.length()) {
-                            val t = parts.optJSONObject(i)?.optString("text").orEmpty()
-                            if (t.isNotEmpty()) append(t)
-                        }
-                    }.takeIf { it.isNotEmpty() }
-                } else null
-            }
-            CustomApiProtocol.ANTHROPIC_CLAUDE -> {
-                if (obj.optString("type") == "content_block_delta") {
-                    obj.optJSONObject("delta")?.optString("text")?.takeIf { it.isNotEmpty() }
-                } else null
-            }
-            CustomApiProtocol.OLLAMA_LOCAL -> extractOllamaDelta(jsonPayload)
-            CustomApiProtocol.OPENAI_COMPATIBLE, CustomApiProtocol.AUTO_DETECT -> {
-                obj.optJSONArray("choices")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("delta")
-                    ?.optString("content")
-                    ?.takeIf { it.isNotEmpty() }
-            }
-        }
-    } catch (_: Exception) {
-        null
-    }
-
     private fun extractNonStreamingText(protocol: CustomApiProtocol, rawJson: String): String = try {
         val obj = JSONObject(rawJson)
         when (protocol) {
@@ -836,5 +1039,26 @@ class ChatEngine {
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        /**
+         * Parses third-party REST JSON tool fallback replies of shape:
+         * `{"vesper_tool":"open_app","arguments":{"app_name":"YouTube"}}`
+         */
+        fun parseFallbackToolCallJson(rawText: String): ToolCallRequest? {
+            val jsonSlice = PhoneControlEngine.extractBalancedJsonObject(rawText) ?: return null
+            return try {
+                val obj = JSONObject(jsonSlice)
+                val toolName = obj.optString("vesper_tool").trim()
+                if (toolName.isEmpty() || toolName !in VesperToolRegistry.toolNames) return null
+                val argsObj = obj.optJSONObject("arguments") ?: JSONObject()
+                ToolCallRequest(
+                    callId = "fallback_${System.currentTimeMillis()}",
+                    name = toolName,
+                    argumentsJson = argsObj.toString()
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 }

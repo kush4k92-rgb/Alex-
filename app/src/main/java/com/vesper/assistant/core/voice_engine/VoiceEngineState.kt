@@ -5,6 +5,8 @@ import com.vesper.assistant.core.config.AppConfig
 import com.vesper.assistant.core.config.CustomApiProtocol
 import com.vesper.assistant.core.config.CustomHeader
 import com.vesper.assistant.core.config.VoiceProvider
+import com.vesper.assistant.core.phone_control.ToolCallRequest
+import com.vesper.assistant.core.phone_control.ToolCallResult
 import com.vesper.assistant.core.voices.VoiceProfile
 import java.util.UUID
 
@@ -66,6 +68,7 @@ interface VoiceEngineCallbacks {
     fun onInputAmplitude(level: Float)
     fun onOutputAmplitude(level: Float)
     fun onBargeIn()
+    fun onToolCall(request: ToolCallRequest, respond: (ToolCallResult) -> Unit) {}
 }
 
 interface VoiceEngine {
@@ -75,6 +78,8 @@ interface VoiceEngine {
     fun setOutputVolume(volume: Float)
     fun setSpeechSpeed(speed: Float)
     fun setAutomationPaused(paused: Boolean) {}
+    fun setPhoneCallPaused(paused: Boolean) {}
+    fun setMediaEchoGuardActive(active: Boolean) {}
     fun speakText(text: String) {}
     fun stop()
 }

@@ -41,11 +41,13 @@ data class PendingConfirmation(
 
 /**
  * Foreground overlay service displaying:
- * 1. A sleek Deep Navy + Neon Cyan status pill at the top of the screen with a red STOP button.
- * 2. An explicit Allow / Cancel confirmation dialog over any app before sensitive actions.
+ * 1. A non-focusable, non-touch-modal Deep Navy + Neon Cyan status pill with red STOP button
+ *    (plus FLAG_KEEP_SCREEN_ON so display never dims/locks mid-workflow).
+ * 2. Mandatory Allow / Cancel confirmation dialog before any sensitive/irreversible action.
+ * 3. User Handover (Resume / Cancel) dialog on FLAG_SECURE / banking PIN / OTP screens.
  *
- * When Overlay permission is unavailable, confirmation falls back safely to [inAppConfirmation]
- * inside VESPER's Compose UI so the confirmation gate is NEVER bypassed.
+ * When Overlay permission is unavailable, both confirmation & handover safely fall back to
+ * Compose in-app dialogs so safety gates are NEVER bypassed.
  */
 class VesperControlOverlayService : Service() {
 
@@ -53,7 +55,7 @@ class VesperControlOverlayService : Service() {
     private var windowManager: WindowManager? = null
     private var pillView: View? = null
     private var pillTextView: TextView? = null
-    private var confirmOverlayView: View? = null
+    private var modalOverlayView: View? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -73,7 +75,8 @@ class VesperControlOverlayService : Service() {
             }
             ACTION_HIDE -> {
                 removePill()
-                removeConfirmDialog()
+                removeModalOverlay()
+                _isOverlayActive.value = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -89,7 +92,8 @@ class VesperControlOverlayService : Service() {
 
     override fun onDestroy() {
         removePill()
-        removeConfirmDialog()
+        removeModalOverlay()
+        _isOverlayActive.value = false
         if (instance === this) instance = null
         super.onDestroy()
     }
@@ -107,7 +111,6 @@ class VesperControlOverlayService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (_: Exception) {
-            // Gracefully stay non-fatal if foreground start is blocked by OS state
         }
     }
 
@@ -115,7 +118,9 @@ class VesperControlOverlayService : Service() {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val stopIntent = PendingIntent.getService(
@@ -156,6 +161,7 @@ class VesperControlOverlayService : Service() {
             val existing = pillTextView
             if (pillView != null && existing != null) {
                 existing.text = "VESPER • $statusText"
+                _isOverlayActive.value = true
                 return@post
             }
 
@@ -173,9 +179,7 @@ class VesperControlOverlayService : Service() {
             }
 
             val dot = View(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
-                    marginEnd = dp(8)
-                }
+                layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) }
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
                     setColor(Color.parseColor("#32DFF5"))
@@ -224,7 +228,9 @@ class VesperControlOverlayService : Service() {
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 overlayType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -235,18 +241,26 @@ class VesperControlOverlayService : Service() {
                 wm.addView(container, params)
                 pillView = container
                 pillTextView = label
+                _isOverlayActive.value = true
             } catch (_: Exception) {
                 pillView = null
                 pillTextView = null
+                _isOverlayActive.value = false
             }
         }
     }
 
-    private fun showConfirmOverlay(title: String, detail: String) {
+    private fun showModalOverlay(
+        title: String,
+        detail: String,
+        positiveLabel: String,
+        negativeLabel: String,
+        onResult: (Boolean) -> Unit
+    ) {
         mainHandler.post {
             if (!Settings.canDrawOverlays(this)) return@post
             val wm = windowManager ?: return@post
-            removeConfirmDialog()
+            removeModalOverlay()
 
             val backdrop = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -286,16 +300,16 @@ class VesperControlOverlayService : Service() {
             }
 
             val cancelBtn = TextView(this).apply {
-                text = getString(R.string.overlay_action_cancel)
+                text = negativeLabel
                 setTextColor(Color.parseColor("#8A9BB2"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 setPadding(dp(16), dp(10), dp(16), dp(10))
-                setOnClickListener { resolvePendingConfirmation(false) }
+                setOnClickListener { onResult(false) }
             }
 
             val allowBtn = TextView(this).apply {
-                text = getString(R.string.overlay_action_allow)
+                text = positiveLabel
                 setTextColor(Color.parseColor("#080E1A"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -309,7 +323,7 @@ class VesperControlOverlayService : Service() {
                     cornerRadius = dp(12).toFloat()
                     setColor(Color.parseColor("#32DFF5"))
                 }
-                setOnClickListener { resolvePendingConfirmation(true) }
+                setOnClickListener { onResult(true) }
             }
 
             btnRow.addView(cancelBtn)
@@ -330,15 +344,16 @@ class VesperControlOverlayService : Service() {
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 overlayType,
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                 PixelFormat.TRANSLUCENT
             )
 
             try {
                 wm.addView(backdrop, params)
-                confirmOverlayView = backdrop
+                modalOverlayView = backdrop
             } catch (_: Exception) {
-                confirmOverlayView = null
+                modalOverlayView = null
             }
         }
     }
@@ -346,26 +361,21 @@ class VesperControlOverlayService : Service() {
     private fun removePill() {
         mainHandler.post {
             pillView?.let {
-                try {
-                    windowManager?.removeView(it)
-                } catch (_: Exception) {
-                }
+                try { windowManager?.removeView(it) } catch (_: Exception) {}
             }
             pillView = null
             pillTextView = null
             _activeStatusText.value = null
+            _isOverlayActive.value = false
         }
     }
 
-    private fun removeConfirmDialog() {
+    private fun removeModalOverlay() {
         mainHandler.post {
-            confirmOverlayView?.let {
-                try {
-                    windowManager?.removeView(it)
-                } catch (_: Exception) {
-                }
+            modalOverlayView?.let {
+                try { windowManager?.removeView(it) } catch (_: Exception) {}
             }
-            confirmOverlayView = null
+            modalOverlayView = null
         }
     }
 
@@ -389,13 +399,20 @@ class VesperControlOverlayService : Service() {
         @Volatile
         private var stopListener: (() -> Unit)? = null
 
-        private var pendingDeferred: CompletableDeferred<Boolean>? = null
+        private var pendingConfirmDeferred: CompletableDeferred<Boolean>? = null
+        private var pendingHandoverDeferred: CompletableDeferred<Boolean>? = null
+
+        private val _isOverlayActive = MutableStateFlow(false)
+        val isOverlayActive: StateFlow<Boolean> = _isOverlayActive.asStateFlow()
 
         private val _activeStatusText = MutableStateFlow<String?>(null)
         val activeStatusText: StateFlow<String?> = _activeStatusText.asStateFlow()
 
         private val _inAppConfirmation = MutableStateFlow<PendingConfirmation?>(null)
         val inAppConfirmation: StateFlow<PendingConfirmation?> = _inAppConfirmation.asStateFlow()
+
+        private val _inAppHandover = MutableStateFlow<HandoverRequest?>(null)
+        val inAppHandover: StateFlow<HandoverRequest?> = _inAppHandover.asStateFlow()
 
         fun setOnStopRequested(listener: (() -> Unit)?) {
             stopListener = listener
@@ -413,7 +430,6 @@ class VesperControlOverlayService : Service() {
                     context.applicationContext.startService(intent)
                 }
             } catch (_: Exception) {
-                // Keep in-app status text active even if background FGS start is restricted
             }
             instance?.showOrUpdatePill(stepText)
         }
@@ -421,6 +437,8 @@ class VesperControlOverlayService : Service() {
         fun hide(context: Context) {
             _activeStatusText.value = null
             _inAppConfirmation.value = null
+            _inAppHandover.value = null
+            _isOverlayActive.value = false
             val svc = instance
             if (svc != null) {
                 val intent = Intent(context.applicationContext, VesperControlOverlayService::class.java).apply {
@@ -430,7 +448,7 @@ class VesperControlOverlayService : Service() {
                     context.applicationContext.startService(intent)
                 } catch (_: Exception) {
                     svc.removePill()
-                    svc.removeConfirmDialog()
+                    svc.removeModalOverlay()
                 }
             }
         }
@@ -440,14 +458,20 @@ class VesperControlOverlayService : Service() {
             title: String,
             detail: String
         ): Boolean {
-            pendingDeferred?.cancel()
+            pendingConfirmDeferred?.cancel()
             val deferred = CompletableDeferred<Boolean>()
-            pendingDeferred = deferred
+            pendingConfirmDeferred = deferred
 
             val canOverlay = Settings.canDrawOverlays(context)
             val svc = instance
             if (canOverlay && svc != null) {
-                svc.showConfirmOverlay(title, detail)
+                svc.showModalOverlay(
+                    title = title,
+                    detail = detail,
+                    positiveLabel = context.getString(R.string.overlay_action_allow),
+                    negativeLabel = context.getString(R.string.overlay_action_cancel),
+                    onResult = ::resolvePendingConfirmation
+                )
             } else {
                 _inAppConfirmation.value = PendingConfirmation(title = title, detail = detail)
             }
@@ -456,19 +480,67 @@ class VesperControlOverlayService : Service() {
                 deferred.await()
             } finally {
                 _inAppConfirmation.value = null
-                instance?.removeConfirmDialog()
+                instance?.removeModalOverlay()
             }
         }
 
         fun resolvePendingConfirmation(allowed: Boolean) {
             _inAppConfirmation.value = null
-            instance?.removeConfirmDialog()
-            pendingDeferred?.complete(allowed)
-            pendingDeferred = null
+            instance?.removeModalOverlay()
+            pendingConfirmDeferred?.complete(allowed)
+            pendingConfirmDeferred = null
+        }
+
+        /**
+         * Requests user handover (e.g., FLAG_SECURE banking/PIN screen or OTP entry).
+         * Returns true if user tapped Resume, false if user tapped Cancel.
+         */
+        suspend fun requestHandover(
+            context: Context,
+            title: String,
+            detail: String,
+            isSecureScreen: Boolean = false
+        ): Boolean {
+            pendingHandoverDeferred?.cancel()
+            val deferred = CompletableDeferred<Boolean>()
+            pendingHandoverDeferred = deferred
+
+            val canOverlay = Settings.canDrawOverlays(context)
+            val svc = instance
+            if (canOverlay && svc != null) {
+                svc.showModalOverlay(
+                    title = title,
+                    detail = detail,
+                    positiveLabel = context.getString(R.string.overlay_action_resume),
+                    negativeLabel = context.getString(R.string.overlay_action_cancel),
+                    onResult = ::resolvePendingHandover
+                )
+            } else {
+                _inAppHandover.value = HandoverRequest(
+                    title = title,
+                    detail = detail,
+                    isSecureScreen = isSecureScreen
+                )
+            }
+
+            return try {
+                deferred.await()
+            } finally {
+                _inAppHandover.value = null
+                instance?.removeModalOverlay()
+            }
+        }
+
+        fun resolvePendingHandover(resume: Boolean) {
+            _inAppHandover.value = null
+            instance?.removeModalOverlay()
+            pendingHandoverDeferred?.complete(resume)
+            pendingHandoverDeferred = null
         }
 
         private fun triggerStopFromUser() {
             resolvePendingConfirmation(false)
+            resolvePendingHandover(false)
             _activeStatusText.value = null
             stopListener?.invoke()
         }
