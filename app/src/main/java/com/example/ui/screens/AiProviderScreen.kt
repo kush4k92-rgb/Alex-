@@ -72,6 +72,8 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.core.config.ApiMode
 import com.example.core.config.AppConfig
+import com.example.core.config.CustomApiProtocol
+import com.example.core.config.CustomHeader
 import com.example.core.config.VoiceProvider
 import com.example.core.personas.PersonaManager
 import com.example.ui.theme.CallRed
@@ -89,18 +91,21 @@ import com.example.ui.theme.SlateSurfaceAlt
 import com.example.ui.theme.StatusGreen
 
 /**
- * Screen 5A: AI Provider Configuration.
- * Strictly zero manual VAD, barge-in, reconnect, or debug toggles.
+ * Screen 5A: AI Provider / Add Provider screen supporting both Direct API and full Custom API modes.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AiProviderScreen(
     config: AppConfig,
     isDetectingModels: Boolean,
+    isTestingConnection: Boolean,
     statusMessage: String?,
     statusIsError: Boolean,
     onDetectModels: (ApiMode, VoiceProvider, String, String) -> Unit,
-    onSaveAndConnect: (ApiMode, VoiceProvider, String, String, String, String) -> Unit,
+    onSaveDirectConfig: (VoiceProvider, String, String, String) -> Unit,
+    onDiscoverCustomModels: (String, String, CustomApiProtocol, List<CustomHeader>, Int) -> Unit,
+    onTestCustomConnection: (String, String, CustomApiProtocol, String, List<CustomHeader>, Int) -> Unit,
+    onSaveCustomConfig: (String, String, Boolean, String, CustomApiProtocol, List<CustomHeader>, Int, String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -109,11 +114,13 @@ fun AiProviderScreen(
 
     var apiMode by remember(config.apiMode) { mutableStateOf(config.apiMode) }
     var provider by remember(config.provider) { mutableStateOf(config.provider) }
-    var baseUrl by remember(config.customBaseUrl) { mutableStateOf(config.customBaseUrl) }
     var apiKey by remember { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
-    var selectedModel by remember(config.provider, config.activeModel) {
-        mutableStateOf(config.activeModel)
+    var selectedModel by remember(config.provider, config.selectedModelsByProvider) {
+        mutableStateOf(
+            config.selectedModelsByProvider[config.provider.id]?.takeIf { it.isNotBlank() }
+                ?: config.provider.defaultModel
+        )
     }
     var selectedPersonaId by remember(config.selectedPersonaId) {
         mutableStateOf(config.selectedPersonaId)
@@ -123,7 +130,6 @@ fun AiProviderScreen(
     var modelSheetOpen by remember { mutableStateOf(false) }
     var personaMenuOpen by remember { mutableStateOf(false) }
 
-    // Prefer real fetched models; only show selected/defaults before first live fetch.
     val availableModels = remember(provider, config.provider, config.detectedModels, selectedModel) {
         val fetched = if (config.provider == provider) config.detectedModels else emptyList()
         if (fetched.isNotEmpty()) {
@@ -133,7 +139,6 @@ fun AiProviderScreen(
         }
     }
 
-    // Automatically select the first detected model if the current selection isn't valid anymore.
     LaunchedEffect(config.detectedModels, provider) {
         if (config.provider == provider && config.detectedModels.isNotEmpty()) {
             if (selectedModel.isBlank() || selectedModel !in config.detectedModels) {
@@ -143,11 +148,7 @@ fun AiProviderScreen(
     }
 
     val activePersona = remember(selectedPersonaId) { PersonaManager.findById(selectedPersonaId) }
-    val hasSavedKey = if (apiMode == ApiMode.CUSTOM) {
-        config.hasCustomKey || (provider.id in config.savedKeyProviders)
-    } else {
-        (provider.id in config.savedKeyProviders)
-    }
+    val hasSavedDirectKey = provider.id in config.savedKeyProviders
 
     Column(
         modifier = modifier
@@ -157,6 +158,7 @@ fun AiProviderScreen(
             .navigationBarsPadding()
             .imePadding()
     ) {
+        // Top Bar: Back arrow + Add Provider (Custom API) / AI Provider (Direct API)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -174,7 +176,9 @@ fun AiProviderScreen(
                 )
             }
             Text(
-                text = stringResource(R.string.ai_provider_title),
+                text = stringResource(
+                    if (apiMode == ApiMode.CUSTOM) R.string.add_provider_title else R.string.ai_provider_title
+                ),
                 style = MaterialTheme.typography.headlineMedium.copy(
                     fontWeight = FontWeight.SemiBold
                 ),
@@ -217,273 +221,233 @@ fun AiProviderScreen(
                 }
             }
 
-            // Custom Base URL field
-            AnimatedVisibility(visible = apiMode == ApiMode.CUSTOM) {
+            if (apiMode == ApiMode.CUSTOM) {
+                CustomApiProviderForm(
+                    config = config,
+                    isDiscoveringModels = isDetectingModels,
+                    isTestingConnection = isTestingConnection,
+                    statusMessage = statusMessage,
+                    statusIsError = statusIsError,
+                    onDiscoverModels = onDiscoverCustomModels,
+                    onTestConnection = onTestCustomConnection,
+                    onSaveCustomConfig = onSaveCustomConfig
+                )
+            } else {
+                // Direct API Form
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FieldLabel(stringResource(R.string.settings_base_url))
-                    DarkTextInputBox(
-                        value = baseUrl,
-                        onValueChange = { baseUrl = it },
-                        placeholder = stringResource(R.string.settings_base_url_placeholder),
-                        testTag = "custom_base_url_input"
-                    )
-                }
-            }
+                    FieldLabel(stringResource(R.string.settings_provider))
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Surface(
+                            onClick = { providerMenuOpen = true },
+                            shape = RoundedCornerShape(16.dp),
+                            color = SlateSurface,
+                            border = BorderStroke(1.dp, SlateBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(58.dp)
+                                .testTag("provider_dropdown")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(NavyBackground),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = Color.Transparent,
+                                        border = BorderStroke(1.5.dp, NeonCyan),
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = provider.badgeLetter,
+                                                style = MaterialTheme.typography.titleMedium.copy(
+                                                    fontWeight = FontWeight.Bold
+                                                ),
+                                                color = NeonCyan
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(14.dp))
+                                Text(
+                                    text = provider.displayName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = CrispWhite,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = CoolGrey
+                                )
+                            }
+                        }
 
-            // Provider Dropdown (4 Providers)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                FieldLabel(stringResource(R.string.settings_provider))
-                Box(modifier = Modifier.fillMaxWidth()) {
+                        DropdownMenu(
+                            expanded = providerMenuOpen,
+                            onDismissRequest = { providerMenuOpen = false },
+                            modifier = Modifier.background(SlateSurfaceAlt)
+                        ) {
+                            VoiceProvider.entries.forEach { entry ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = entry.displayName,
+                                            color = if (entry == provider) NeonCyan else CrispWhite
+                                        )
+                                    },
+                                    onClick = {
+                                        provider = entry
+                                        selectedModel = config.selectedModelsByProvider[entry.id]
+                                            ?.takeIf { it.isNotBlank() }
+                                            ?: entry.defaultModel
+                                        providerMenuOpen = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // API Key Input (single-line masked + eye + paste)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FieldLabel(stringResource(R.string.settings_api_key))
                     Surface(
-                        onClick = { providerMenuOpen = true },
                         shape = RoundedCornerShape(16.dp),
                         color = SlateSurface,
                         border = BorderStroke(1.dp, SlateBorder),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(58.dp)
-                            .testTag("provider_dropdown")
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 16.dp),
+                                .padding(start = 16.dp, end = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(NavyBackground),
-                                contentAlignment = Alignment.Center
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart
                             ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = Color.Transparent,
-                                    border = BorderStroke(1.5.dp, NeonCyan),
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Text(
-                                            text = provider.badgeLetter,
-                                            style = MaterialTheme.typography.titleMedium.copy(
-                                                fontWeight = FontWeight.Bold
-                                            ),
-                                            color = NeonCyan
-                                        )
-                                    }
-                                }
-                            }
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Text(
-                                text = provider.displayName,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = CrispWhite,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = null,
-                                tint = CoolGrey
-                            )
-                        }
-                    }
-
-                    DropdownMenu(
-                        expanded = providerMenuOpen,
-                        onDismissRequest = { providerMenuOpen = false },
-                        modifier = Modifier.background(SlateSurfaceAlt)
-                    ) {
-                        VoiceProvider.entries.forEach { entry ->
-                            DropdownMenuItem(
-                                text = {
+                                if (apiKey.isEmpty()) {
                                     Text(
-                                        text = entry.displayName,
-                                        color = if (entry == provider) NeonCyan else CrispWhite
+                                        text = if (hasSavedDirectKey) "••••••••••••••••"
+                                            else provider.keyPlaceholder,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = CoolGrey,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
-                                },
-                                onClick = {
-                                    provider = entry
-                                    selectedModel = config.selectedModelsByProvider[entry.id]
-                                        ?.takeIf { it.isNotBlank() }
-                                        ?: entry.defaultModel
-                                    providerMenuOpen = false
                                 }
-                            )
-                        }
-                    }
-                }
-            }
-
-            // API Key Input (strictly single-line masked + eye toggle + clipboard paste)
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                FieldLabel(stringResource(R.string.settings_api_key))
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = SlateSurface,
-                    border = BorderStroke(1.dp, SlateBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(58.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(start = 16.dp, end = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier.weight(1f),
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            if (apiKey.isEmpty()) {
-                                Text(
-                                    text = if (hasSavedKey) "••••••••••••••••"
-                                        else provider.keyPlaceholder,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = CoolGrey,
+                                BasicTextField(
+                                    value = apiKey,
+                                    onValueChange = { apiKey = it.replace("\n", "").replace("\r", "") },
+                                    singleLine = true,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Password,
+                                        autoCorrectEnabled = false
+                                    ),
+                                    visualTransformation = if (showKey) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = CrispWhite),
+                                    cursorBrush = SolidColor(NeonCyan),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("api_key_input")
                                 )
                             }
-                            BasicTextField(
-                                value = apiKey,
-                                onValueChange = { apiKey = it.replace("\n", "").replace("\r", "") },
-                                singleLine = true,
-                                maxLines = 1,
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Password,
-                                    autoCorrectEnabled = false
-                                ),
-                                visualTransformation = if (showKey) {
-                                    VisualTransformation.None
-                                } else {
-                                    PasswordVisualTransformation()
-                                },
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = CrispWhite),
-                                cursorBrush = SolidColor(NeonCyan),
+
+                            IconButton(
+                                onClick = { showKey = !showKey },
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("api_key_input")
-                            )
-                        }
+                                    .size(48.dp)
+                                    .testTag("toggle_api_key_visibility")
+                            ) {
+                                Icon(
+                                    imageVector = if (showKey) Icons.Outlined.VisibilityOff
+                                        else Icons.Outlined.Visibility,
+                                    contentDescription = stringResource(R.string.cd_show_key),
+                                    tint = CrispWhite,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
 
-                        IconButton(
-                            onClick = { showKey = !showKey },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("toggle_api_key_visibility")
-                        ) {
-                            Icon(
-                                imageVector = if (showKey) Icons.Outlined.VisibilityOff
-                                    else Icons.Outlined.Visibility,
-                                contentDescription = stringResource(R.string.cd_show_key),
-                                tint = CrispWhite,
-                                modifier = Modifier.size(21.dp)
-                            )
-                        }
-
-                        IconButton(
-                            onClick = {
-                                val pasted = clipboard.getText()?.text?.trim()
-                                    ?.replace("\n", "")?.replace("\r", "").orEmpty()
-                                if (pasted.isNotEmpty()) apiKey = pasted
-                            },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("paste_api_key_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.ContentPaste,
-                                contentDescription = stringResource(R.string.cd_paste_key),
-                                tint = CrispWhite,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Model label + Auto-Detect Refresh button + clean dark ModalBottomSheet Picker
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    FieldLabel(stringResource(R.string.settings_model))
-                    IconButton(
-                        onClick = { onDetectModels(apiMode, provider, baseUrl, apiKey) },
-                        enabled = !isDetectingModels,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("detect_models_button")
-                    ) {
-                        if (isDetectingModels) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = NeonCyan
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = stringResource(R.string.cd_detect_models),
-                                tint = NeonCyan,
-                                modifier = Modifier.size(22.dp)
-                            )
+                            IconButton(
+                                onClick = {
+                                    val pasted = clipboard.getText()?.text?.trim()
+                                        ?.replace("\n", "")?.replace("\r", "").orEmpty()
+                                    if (pasted.isNotEmpty()) apiKey = pasted
+                                },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("paste_api_key_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentPaste,
+                                    contentDescription = stringResource(R.string.cd_paste_key),
+                                    tint = CrispWhite,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
 
-                Surface(
-                    onClick = { modelSheetOpen = true },
-                    shape = RoundedCornerShape(16.dp),
-                    color = SlateSurface,
-                    border = BorderStroke(1.dp, SlateBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(58.dp)
-                        .testTag("model_dropdown")
-                ) {
+                // Model label + Auto-Detect Refresh + dark bottom sheet picker
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = selectedModel.ifBlank {
-                                stringResource(R.string.settings_model_placeholder)
-                            },
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = if (selectedModel.isNotBlank()) CrispWhite else CoolGrey,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = null,
-                            tint = CoolGrey
-                        )
+                        FieldLabel(stringResource(R.string.settings_model))
+                        IconButton(
+                            onClick = { onDetectModels(ApiMode.DIRECT, provider, "", apiKey) },
+                            enabled = !isDetectingModels,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("detect_models_button")
+                        ) {
+                            if (isDetectingModels) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = NeonCyan
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = stringResource(R.string.cd_detect_models),
+                                    tint = NeonCyan,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
                     }
-                }
-            }
 
-            // Persona Dropdown
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                FieldLabel(stringResource(R.string.settings_persona))
-                Box(modifier = Modifier.fillMaxWidth()) {
                     Surface(
-                        onClick = { personaMenuOpen = true },
+                        onClick = { modelSheetOpen = true },
                         shape = RoundedCornerShape(16.dp),
                         color = SlateSurface,
                         border = BorderStroke(1.dp, SlateBorder),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(58.dp)
-                            .testTag("persona_dropdown")
+                            .testTag("model_dropdown")
                     ) {
                         Row(
                             modifier = Modifier
@@ -492,9 +456,13 @@ fun AiProviderScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = activePersona.title,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = CrispWhite,
+                                text = selectedModel.ifBlank {
+                                    stringResource(R.string.settings_model_placeholder)
+                                },
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (selectedModel.isNotBlank()) CrispWhite else CoolGrey,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
                             Icon(
@@ -504,89 +472,117 @@ fun AiProviderScreen(
                             )
                         }
                     }
+                }
 
-                    DropdownMenu(
-                        expanded = personaMenuOpen,
-                        onDismissRequest = { personaMenuOpen = false },
-                        modifier = Modifier.background(SlateSurfaceAlt)
-                    ) {
-                        PersonaManager.personas.forEach { p ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = p.title,
-                                        color = if (p.id == selectedPersonaId) NeonCyan else CrispWhite
-                                    )
-                                },
-                                onClick = {
-                                    selectedPersonaId = p.id
-                                    personaMenuOpen = false
-                                }
+                // Persona Dropdown
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FieldLabel(stringResource(R.string.settings_persona))
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Surface(
+                            onClick = { personaMenuOpen = true },
+                            shape = RoundedCornerShape(16.dp),
+                            color = SlateSurface,
+                            border = BorderStroke(1.dp, SlateBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(58.dp)
+                                .testTag("persona_dropdown")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = activePersona.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = CrispWhite,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = CoolGrey
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = personaMenuOpen,
+                            onDismissRequest = { personaMenuOpen = false },
+                            modifier = Modifier.background(SlateSurfaceAlt)
+                        ) {
+                            PersonaManager.personas.forEach { p ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = p.title,
+                                            color = if (p.id == selectedPersonaId) NeonCyan else CrispWhite
+                                        )
+                                    },
+                                    onClick = {
+                                        selectedPersonaId = p.id
+                                        personaMenuOpen = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = !statusMessage.isNullOrBlank()) {
+                    statusMessage?.let { msg ->
+                        val tint = if (statusIsError) CallRed else StatusGreen
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = tint.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, tint.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tint,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                             )
                         }
                     }
                 }
-            }
 
-            AnimatedVisibility(visible = !statusMessage.isNullOrBlank()) {
-                statusMessage?.let { msg ->
-                    val tint = if (statusIsError) CallRed else StatusGreen
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = tint.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, tint.copy(alpha = 0.4f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tint,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .shadow(
+                            elevation = 14.dp,
+                            shape = RoundedCornerShape(16.dp),
+                            ambientColor = NeonCyan.copy(alpha = 0.35f),
+                            spotColor = NeonCyan.copy(alpha = 0.35f)
                         )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // Full-width cyan-to-blue gradient Save & Connect button
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-                    .shadow(
-                        elevation = 14.dp,
-                        shape = RoundedCornerShape(16.dp),
-                        ambientColor = NeonCyan.copy(alpha = 0.35f),
-                        spotColor = NeonCyan.copy(alpha = 0.35f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(CyanBlueBrush)
+                        .clickable {
+                            onSaveDirectConfig(provider, apiKey, selectedModel, selectedPersonaId)
+                            apiKey = ""
+                        }
+                        .testTag("save_connect_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_save_connect),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 17.sp
+                        ),
+                        color = NavyBackground
                     )
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(CyanBlueBrush)
-                    .clickable {
-                        onSaveAndConnect(
-                            apiMode,
-                            provider,
-                            baseUrl,
-                            apiKey,
-                            selectedModel,
-                            selectedPersonaId
-                        )
-                        apiKey = ""
-                    }
-                    .testTag("save_connect_button"),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = stringResource(R.string.settings_save_connect),
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 17.sp
-                    ),
-                    color = NavyBackground
-                )
-            }
+                }
 
-            Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+            }
         }
     }
 
@@ -718,49 +714,4 @@ private fun FieldLabel(text: String) {
         style = MaterialTheme.typography.labelLarge,
         color = CoolGrey
     )
-}
-
-@Composable
-private fun DarkTextInputBox(
-    value: String,
-    onValueChange: (String) -> Unit,
-    placeholder: String,
-    testTag: String
-) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = SlateSurface,
-        border = BorderStroke(1.dp, SlateBorder),
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(54.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp),
-            contentAlignment = Alignment.CenterStart
-        ) {
-            if (value.isEmpty()) {
-                Text(
-                    text = placeholder,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = CoolGrey,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            BasicTextField(
-                value = value,
-                onValueChange = { onValueChange(it.replace("\n", "").replace("\r", "")) },
-                singleLine = true,
-                maxLines = 1,
-                textStyle = MaterialTheme.typography.bodyLarge.copy(color = CrispWhite),
-                cursorBrush = SolidColor(NeonCyan),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag(testTag)
-            )
-        }
-    }
 }

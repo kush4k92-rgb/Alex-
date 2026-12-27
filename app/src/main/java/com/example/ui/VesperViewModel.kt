@@ -13,6 +13,9 @@ import com.example.core.chat_engine.ChatRole
 import com.example.core.config.ApiMode
 import com.example.core.config.AppConfig
 import com.example.core.config.ConfigRepository
+import com.example.core.config.ConnectionTestResult
+import com.example.core.config.CustomApiProtocol
+import com.example.core.config.CustomHeader
 import com.example.core.config.ModelDetectResult
 import com.example.core.config.ModelDetector
 import com.example.core.config.VoiceProvider
@@ -95,6 +98,9 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _isDetectingModels = MutableStateFlow(false)
     val isDetectingModels: StateFlow<Boolean> = _isDetectingModels.asStateFlow()
+
+    private val _isTestingConnection = MutableStateFlow(false)
+    val isTestingConnection: StateFlow<Boolean> = _isTestingConnection.asStateFlow()
 
     private val _providerStatusMessage = MutableStateFlow<String?>(null)
     val providerStatusMessage: StateFlow<String?> = _providerStatusMessage.asStateFlow()
@@ -263,9 +269,25 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun sendChatInternal(text: String, attachment: ChatAttachment?) {
         val cfg = config.value
-        val apiKey = configRepository.getApiKey(cfg.provider, cfg.apiMode)
+        val isCustom = cfg.apiMode == ApiMode.CUSTOM
+        val apiKey = if (isCustom) {
+            configRepository.getCustomApiKey()
+        } else {
+            configRepository.getDirectApiKey(cfg.provider)
+        }
         lastSentAttachment = attachment
-        if (apiKey.isBlank()) {
+
+        val preflightError = when {
+            isCustom && cfg.customBaseUrl.isBlank() ->
+                "Add your Custom API Base URL in Add Provider to start chatting."
+            isCustom && cfg.customModelId.isBlank() ->
+                "Enter or discover a Model ID in Add Provider to start chatting."
+            !isCustom && apiKey.isBlank() ->
+                "Add your ${cfg.provider.displayName} API key in AI Provider to start chatting."
+            else -> null
+        }
+
+        if (preflightError != null) {
             val userMsg = ChatMessage(
                 role = ChatRole.USER,
                 text = text,
@@ -274,7 +296,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             )
             val errMsg = ChatMessage(
                 role = ChatRole.ASSISTANT,
-                text = "Add your ${cfg.provider.displayName} API key in AI Provider to start chatting.",
+                text = preflightError,
                 isError = true
             )
             ensureSessionStarted()
@@ -311,22 +333,46 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             isVoiceMode = false
         )
 
+        val streamTimeoutMs = if (isCustom) {
+            (cfg.customTimeoutSeconds.coerceIn(
+                AppConfig.MIN_CUSTOM_TIMEOUT_SEC,
+                AppConfig.MAX_CUSTOM_TIMEOUT_SEC
+            ) + 10) * 1000L
+        } else {
+            45_000L
+        }
+
         chatJob?.cancel()
         chatJob = viewModelScope.launch {
             val buffer = StringBuilder()
             try {
-                withTimeout(45_000L) {
-                    chatEngine.streamReply(
-                        provider = cfg.provider,
-                        apiMode = cfg.apiMode,
-                        customBaseUrl = cfg.customBaseUrl,
-                        apiKey = apiKey,
-                        model = cfg.activeChatModel,
-                        fallbackModels = cfg.fallbackChatModels,
-                        systemInstruction = systemInstruction,
-                        history = historySnapshot,
-                        attachment = attachment
-                    ).collect { delta ->
+                withTimeout(streamTimeoutMs) {
+                    val replyFlow = if (isCustom) {
+                        chatEngine.streamCustomReply(
+                            baseUrl = cfg.customBaseUrl,
+                            apiKey = apiKey,
+                            modelId = cfg.customModelId,
+                            protocol = cfg.customProtocol,
+                            customHeaders = cfg.customHeaders,
+                            timeoutSeconds = cfg.customTimeoutSeconds,
+                            systemInstruction = systemInstruction,
+                            history = historySnapshot,
+                            attachment = attachment
+                        )
+                    } else {
+                        chatEngine.streamReply(
+                            provider = cfg.provider,
+                            apiMode = cfg.apiMode,
+                            customBaseUrl = cfg.customBaseUrl,
+                            apiKey = apiKey,
+                            model = cfg.activeChatModel,
+                            fallbackModels = cfg.fallbackChatModels,
+                            systemInstruction = systemInstruction,
+                            history = historySnapshot,
+                            attachment = attachment
+                        )
+                    }
+                    replyFlow.collect { delta ->
                         buffer.append(delta)
                         val currentText = buffer.toString()
                         _messages.update { list ->
@@ -496,22 +542,101 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun saveAndConnect(
-        apiMode: ApiMode,
+    fun discoverCustomModels(
+        baseUrl: String,
+        enteredApiKey: String,
+        protocol: CustomApiProtocol,
+        headers: List<CustomHeader>,
+        timeoutSec: Int
+    ) {
+        val cleanUrl = baseUrl.trim()
+        if (cleanUrl.isBlank()) {
+            _providerStatusIsError.value = true
+            _providerStatusMessage.value = "Enter a Base URL first to discover models."
+            return
+        }
+        val keyToUse = enteredApiKey.trim().ifEmpty {
+            if (CustomApiProtocol.isLocalEndpoint(cleanUrl)) "" else configRepository.getCustomApiKey()
+        }
+
+        _isDetectingModels.value = true
+        _providerStatusMessage.value = null
+
+        viewModelScope.launch {
+            when (val result = ModelDetector.discoverCustomModels(
+                baseUrl = cleanUrl,
+                apiKey = keyToUse,
+                protocol = protocol,
+                customHeaders = headers,
+                timeoutSeconds = timeoutSec
+            )) {
+                is ModelDetectResult.Success -> {
+                    configRepository.saveCustomDetectedModels(result.models)
+                    _providerStatusIsError.value = false
+                    val protoNote = result.resolvedProtocol?.label?.let { " • $it" }.orEmpty()
+                    _providerStatusMessage.value = "Discovered ${result.models.size} models • ${result.latencyMs}ms$protoNote"
+                }
+                is ModelDetectResult.Failure -> {
+                    _providerStatusIsError.value = true
+                    _providerStatusMessage.value = result.message
+                }
+            }
+            _isDetectingModels.value = false
+        }
+    }
+
+    fun testCustomConnection(
+        baseUrl: String,
+        enteredApiKey: String,
+        protocol: CustomApiProtocol,
+        modelId: String,
+        headers: List<CustomHeader>,
+        timeoutSec: Int
+    ) {
+        val cleanUrl = baseUrl.trim()
+        if (cleanUrl.isBlank()) {
+            _providerStatusIsError.value = true
+            _providerStatusMessage.value = "Enter a Base URL to test connection."
+            return
+        }
+        val keyToUse = enteredApiKey.trim().ifEmpty {
+            if (CustomApiProtocol.isLocalEndpoint(cleanUrl)) "" else configRepository.getCustomApiKey()
+        }
+
+        _isTestingConnection.value = true
+        _providerStatusMessage.value = null
+
+        viewModelScope.launch {
+            when (val result = ModelDetector.testCustomConnection(
+                baseUrl = cleanUrl,
+                apiKey = keyToUse,
+                protocol = protocol,
+                modelId = modelId,
+                customHeaders = headers,
+                timeoutSeconds = timeoutSec
+            )) {
+                is ConnectionTestResult.Success -> {
+                    _providerStatusIsError.value = false
+                    val suffix = if (result.detail.isNotBlank()) " (${result.detail})" else ""
+                    _providerStatusMessage.value = "Connected • ${result.latencyMs}ms$suffix"
+                }
+                is ConnectionTestResult.Failure -> {
+                    _providerStatusIsError.value = true
+                    _providerStatusMessage.value = result.message
+                }
+            }
+            _isTestingConnection.value = false
+        }
+    }
+
+    fun saveDirectConfig(
         provider: VoiceProvider,
-        customBaseUrl: String,
         enteredApiKey: String,
         model: String,
         personaId: String
     ) {
-        val trimmedUrl = customBaseUrl.trim()
-        if (apiMode == ApiMode.CUSTOM && trimmedUrl.isBlank()) {
-            _providerStatusIsError.value = true
-            _providerStatusMessage.value = "Enter a Custom Base URL."
-            return
-        }
         val effectiveKey = enteredApiKey.trim().ifEmpty {
-            configRepository.getApiKey(provider, apiMode)
+            configRepository.getDirectApiKey(provider)
         }
         if (effectiveKey.isBlank()) {
             _providerStatusIsError.value = true
@@ -519,16 +644,50 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        configRepository.saveConnectionConfig(
-            apiMode = apiMode,
+        configRepository.saveDirectConfig(
             provider = provider,
-            customBaseUrl = trimmedUrl,
             apiKey = enteredApiKey.trim(),
             model = model,
             personaId = personaId
         )
         _providerStatusIsError.value = false
         _providerStatusMessage.value = "Saved and ready."
+    }
+
+    fun saveCustomConfig(
+        baseUrl: String,
+        enteredApiKey: String,
+        clearKeyIfBlank: Boolean,
+        modelId: String,
+        protocol: CustomApiProtocol,
+        headers: List<CustomHeader>,
+        timeoutSec: Int,
+        voiceEndpointOverride: String
+    ) {
+        val cleanUrl = baseUrl.trim()
+        if (cleanUrl.isBlank()) {
+            _providerStatusIsError.value = true
+            _providerStatusMessage.value = "Enter a Base URL."
+            return
+        }
+        if (modelId.trim().isBlank()) {
+            _providerStatusIsError.value = true
+            _providerStatusMessage.value = "Enter or discover a Model ID."
+            return
+        }
+
+        configRepository.saveCustomConfig(
+            baseUrl = cleanUrl,
+            apiKey = enteredApiKey.trim(),
+            clearKeyIfBlank = clearKeyIfBlank,
+            modelId = modelId.trim(),
+            protocol = protocol,
+            customHeaders = headers,
+            timeoutSeconds = timeoutSec,
+            voiceEndpointOverride = voiceEndpointOverride.trim()
+        )
+        _providerStatusIsError.value = false
+        _providerStatusMessage.value = "Custom provider saved and active."
     }
 
     private fun ensureSessionStarted() {

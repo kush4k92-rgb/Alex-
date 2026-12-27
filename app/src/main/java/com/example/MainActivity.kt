@@ -92,6 +92,7 @@ private fun VesperApp(viewModel: VesperViewModel) {
     val previewState by viewModel.previewState.collectAsStateWithLifecycle()
 
     val isDetectingModels by viewModel.isDetectingModels.collectAsStateWithLifecycle()
+    val isTestingConnection by viewModel.isTestingConnection.collectAsStateWithLifecycle()
     val providerStatusMessage by viewModel.providerStatusMessage.collectAsStateWithLifecycle()
     val providerStatusIsError by viewModel.providerStatusIsError.collectAsStateWithLifecycle()
 
@@ -195,10 +196,14 @@ private fun VesperApp(viewModel: VesperViewModel) {
                 VesperScreen.AiProvider -> AiProviderScreen(
                     config = config,
                     isDetectingModels = isDetectingModels,
+                    isTestingConnection = isTestingConnection,
                     statusMessage = providerStatusMessage,
                     statusIsError = providerStatusIsError,
                     onDetectModels = viewModel::detectModels,
-                    onSaveAndConnect = viewModel::saveAndConnect,
+                    onSaveDirectConfig = viewModel::saveDirectConfig,
+                    onDiscoverCustomModels = viewModel::discoverCustomModels,
+                    onTestCustomConnection = viewModel::testCustomConnection,
+                    onSaveCustomConfig = viewModel::saveCustomConfig,
                     onBack = viewModel::navigateBack
                 )
 

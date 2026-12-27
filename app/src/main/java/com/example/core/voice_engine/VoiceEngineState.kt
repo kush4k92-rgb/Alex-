@@ -47,7 +47,13 @@ data class VoiceEngineConfig(
     val voice: VoiceProfile,
     val systemInstruction: String,
     val outputVolume: Float = 1.0f,
-    val speechSpeed: Float = 1.0f
+    val speechSpeed: Float = 1.0f,
+    val customProtocol: com.example.core.config.CustomApiProtocol = com.example.core.config.CustomApiProtocol.AUTO_DETECT,
+    val customHeaders: List<com.example.core.config.CustomHeader> = emptyList(),
+    val timeoutSeconds: Int = com.example.core.config.AppConfig.DEFAULT_CUSTOM_TIMEOUT_SEC,
+    val voiceEndpointOverride: String = "",
+    val fallbackOpenAiKey: String = "",
+    val fallbackGeminiKey: String = ""
 )
 
 interface VoiceEngineCallbacks {

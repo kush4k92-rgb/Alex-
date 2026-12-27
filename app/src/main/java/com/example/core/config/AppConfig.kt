@@ -74,13 +74,19 @@ enum class VoiceProvider(
 }
 
 /**
- * Immutable persisted app configuration.
+ * Immutable persisted app configuration covering both Direct API and full Custom API providers.
  * VAD, instant barge-in, auto-reconnect, and AEC are always automated in the background.
  */
 data class AppConfig(
     val apiMode: ApiMode = ApiMode.DIRECT,
     val provider: VoiceProvider = VoiceProvider.GOOGLE_GEMINI,
     val customBaseUrl: String = "",
+    val customModelId: String = "",
+    val customProtocol: CustomApiProtocol = CustomApiProtocol.AUTO_DETECT,
+    val customHeaders: List<CustomHeader> = emptyList(),
+    val customTimeoutSeconds: Int = DEFAULT_CUSTOM_TIMEOUT_SEC,
+    val customVoiceEndpointOverride: String = "",
+    val customDetectedModels: List<String> = emptyList(),
     val selectedModelsByProvider: Map<String, String> = emptyMap(),
     val detectedModels: List<String> = emptyList(),
     val selectedVoiceId: String = VoiceRegistry.defaultVoice.id,
@@ -91,11 +97,21 @@ data class AppConfig(
     val hasCustomKey: Boolean = false
 ) {
     val activeModel: String
-        get() = selectedModelsByProvider[provider.id]?.takeIf { it.isNotBlank() }
-            ?: provider.defaultModel
+        get() = if (apiMode == ApiMode.CUSTOM) {
+            customModelId.ifBlank { customDetectedModels.firstOrNull().orEmpty() }
+        } else {
+            selectedModelsByProvider[provider.id]?.takeIf { it.isNotBlank() }
+                ?: provider.defaultModel
+        }
+
+    val effectiveCustomProtocol: CustomApiProtocol
+        get() = CustomApiProtocol.resolve(customProtocol, customBaseUrl)
 
     val activeChatModel: String
         get() {
+            if (apiMode == ApiMode.CUSTOM) {
+                return customModelId.ifBlank { customDetectedModels.firstOrNull().orEmpty() }
+            }
             val selected = activeModel
             val isLiveOnly = isVoiceOnlyModel(provider, selected)
             if (!isLiveOnly) return selected
@@ -104,37 +120,60 @@ data class AppConfig(
         }
 
     val fallbackChatModels: List<String>
-        get() = when (provider) {
-            VoiceProvider.GOOGLE_GEMINI -> listOf(
-                provider.defaultChatModel,
-                "gemini-3.5-flash-lite",
-                "gemini-2.5-flash",
-                "gemini-2.5-flash-lite"
-            )
-            VoiceProvider.OPENAI -> listOf(
-                provider.defaultChatModel,
-                "gpt-4o-mini",
-                "gpt-4o"
-            )
-            VoiceProvider.ANTHROPIC -> listOf(
-                "claude-haiku-4-5",
-                provider.defaultChatModel
-            )
-            VoiceProvider.OPENROUTER -> listOf(
-                provider.defaultChatModel,
-                "openai/gpt-4.1-mini"
-            )
-        }.filter { it.isNotBlank() && it != activeChatModel }.distinct()
+        get() = if (apiMode == ApiMode.CUSTOM) {
+            emptyList()
+        } else {
+            when (provider) {
+                VoiceProvider.GOOGLE_GEMINI -> listOf(
+                    provider.defaultChatModel,
+                    "gemini-3.5-flash-lite",
+                    "gemini-2.5-flash",
+                    "gemini-2.5-flash-lite"
+                )
+                VoiceProvider.OPENAI -> listOf(
+                    provider.defaultChatModel,
+                    "gpt-4o-mini",
+                    "gpt-4o"
+                )
+                VoiceProvider.ANTHROPIC -> listOf(
+                    "claude-haiku-4-5",
+                    provider.defaultChatModel
+                )
+                VoiceProvider.OPENROUTER -> listOf(
+                    provider.defaultChatModel,
+                    "openai/gpt-4.1-mini"
+                )
+            }.filter { it.isNotBlank() && it != activeChatModel }.distinct()
+        }
 
     val activeVoiceModel: String
         get() {
+            if (apiMode == ApiMode.CUSTOM) return customModelId
             val selected = activeModel
             if (isVoiceOnlyModel(provider, selected)) return selected
             val detectedLive = detectedModels.firstOrNull { isVoiceOnlyModel(provider, it) }
             return detectedLive ?: provider.defaultVoiceModel
         }
 
+    val hasActiveApiKey: Boolean
+        get() = if (apiMode == ApiMode.CUSTOM) {
+            hasCustomKey || CustomApiProtocol.isLocalEndpoint(customBaseUrl)
+        } else {
+            provider.id in savedKeyProviders
+        }
+
+    val isConfigured: Boolean
+        get() = if (apiMode == ApiMode.CUSTOM) {
+            customBaseUrl.isNotBlank() && customModelId.isNotBlank()
+        } else {
+            provider.id in savedKeyProviders
+        }
+
     companion object {
+        const val DEFAULT_CUSTOM_TIMEOUT_SEC = 25
+        const val MIN_CUSTOM_TIMEOUT_SEC = 15
+        const val MAX_CUSTOM_TIMEOUT_SEC = 60
+
         fun isVoiceOnlyModel(provider: VoiceProvider, model: String): Boolean {
             val lower = model.lowercase()
             return when (provider) {
@@ -146,14 +185,4 @@ data class AppConfig(
             }
         }
     }
-
-    val hasActiveApiKey: Boolean
-        get() = if (apiMode == ApiMode.CUSTOM) {
-            hasCustomKey || provider.id in savedKeyProviders
-        } else {
-            provider.id in savedKeyProviders
-        }
-
-    val isConfigured: Boolean
-        get() = hasActiveApiKey && (apiMode == ApiMode.DIRECT || customBaseUrl.isNotBlank())
 }

@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONArray
+import org.json.JSONObject
 
 class ConfigRepository(context: Context) {
 
@@ -34,11 +35,31 @@ class ConfigRepository(context: Context) {
         p.id to prefs.getString("$KEY_MODEL_PREFIX${p.id}", p.defaultModel).orEmpty().ifBlank { p.defaultModel }
     }
 
-    private fun loadDetectedModels(provider: VoiceProvider): List<String> {
-        val raw = prefs.getString("$KEY_DETECTED_PREFIX${provider.id}", null) ?: return emptyList()
+    private fun loadStringList(key: String): List<String> {
+        val raw = prefs.getString(key, null) ?: return emptyList()
         return try {
             val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun loadDetectedModels(provider: VoiceProvider): List<String> =
+        loadStringList("$KEY_DETECTED_PREFIX${provider.id}")
+
+    private fun loadCustomHeaders(): List<CustomHeader> {
+        val raw = prefs.getString(KEY_CUSTOM_HEADERS, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val k = obj.optString("key").trim()
+                    val v = obj.optString("value").trim()
+                    if (k.isNotEmpty()) add(CustomHeader(k, v))
+                }
+            }
         } catch (_: Exception) {
             emptyList()
         }
@@ -58,6 +79,15 @@ class ConfigRepository(context: Context) {
             apiMode = apiMode,
             provider = provider,
             customBaseUrl = prefs.getString(KEY_CUSTOM_BASE_URL, "").orEmpty(),
+            customModelId = prefs.getString(KEY_CUSTOM_MODEL_ID, "").orEmpty(),
+            customProtocol = CustomApiProtocol.fromId(prefs.getString(KEY_CUSTOM_PROTOCOL, null)),
+            customHeaders = loadCustomHeaders(),
+            customTimeoutSeconds = prefs.getInt(
+                KEY_CUSTOM_TIMEOUT_SEC,
+                AppConfig.DEFAULT_CUSTOM_TIMEOUT_SEC
+            ).coerceIn(AppConfig.MIN_CUSTOM_TIMEOUT_SEC, AppConfig.MAX_CUSTOM_TIMEOUT_SEC),
+            customVoiceEndpointOverride = prefs.getString(KEY_CUSTOM_VOICE_ENDPOINT, "").orEmpty(),
+            customDetectedModels = loadStringList(KEY_CUSTOM_DETECTED_MODELS),
             selectedModelsByProvider = loadModelsMap(),
             detectedModels = loadDetectedModels(provider),
             selectedVoiceId = voiceId,
@@ -71,46 +101,98 @@ class ConfigRepository(context: Context) {
 
     fun getApiKey(provider: VoiceProvider, apiMode: ApiMode = _config.value.apiMode): String {
         if (apiMode == ApiMode.CUSTOM) {
-            val custom = keyStore.readSecret(SecureKeyStore.KEY_CUSTOM_API)
-            if (custom.isNotBlank()) return custom
+            return keyStore.readSecret(SecureKeyStore.KEY_CUSTOM_API)
         }
         return keyStore.readSecret(storeKeyFor(provider))
     }
 
-    fun saveConnectionConfig(
-        apiMode: ApiMode,
+    fun getCustomApiKey(): String = keyStore.readSecret(SecureKeyStore.KEY_CUSTOM_API)
+
+    fun getDirectApiKey(provider: VoiceProvider): String = keyStore.readSecret(storeKeyFor(provider))
+
+    fun saveDirectConfig(
         provider: VoiceProvider,
-        customBaseUrl: String,
         apiKey: String,
         model: String,
         personaId: String
     ) {
-        val cleanedUrl = customBaseUrl.trim().trimEnd('/')
         val cleanedModel = model.trim().ifBlank { provider.defaultModel }
         val validPersonaId = PersonaManager.findById(personaId).id
 
         prefs.edit()
-            .putString(KEY_API_MODE, apiMode.id)
+            .putString(KEY_API_MODE, ApiMode.DIRECT.id)
             .putString(KEY_PROVIDER, provider.id)
-            .putString(KEY_CUSTOM_BASE_URL, cleanedUrl)
             .putString("$KEY_MODEL_PREFIX${provider.id}", cleanedModel)
             .putString(KEY_PERSONA_ID, validPersonaId)
             .apply()
 
         if (apiKey.isNotBlank()) {
-            val vaultKey = if (apiMode == ApiMode.CUSTOM) SecureKeyStore.KEY_CUSTOM_API else storeKeyFor(provider)
-            keyStore.saveSecret(vaultKey, apiKey)
+            keyStore.saveSecret(storeKeyFor(provider), apiKey.trim())
         }
 
         _config.update {
             it.copy(
-                apiMode = apiMode,
+                apiMode = ApiMode.DIRECT,
                 provider = provider,
-                customBaseUrl = cleanedUrl,
                 selectedModelsByProvider = loadModelsMap(),
                 detectedModels = loadDetectedModels(provider),
                 selectedPersonaId = validPersonaId,
                 savedKeyProviders = savedKeyProviders(),
+                hasCustomKey = keyStore.hasSecret(SecureKeyStore.KEY_CUSTOM_API)
+            )
+        }
+    }
+
+    fun saveCustomConfig(
+        baseUrl: String,
+        apiKey: String,
+        clearKeyIfBlank: Boolean,
+        modelId: String,
+        protocol: CustomApiProtocol,
+        customHeaders: List<CustomHeader>,
+        timeoutSeconds: Int,
+        voiceEndpointOverride: String
+    ) {
+        val cleanedUrl = CustomApiProtocol.normalizeBaseUrl(baseUrl)
+        val cleanedModel = modelId.trim()
+        val cleanedVoiceUrl = CustomApiProtocol.normalizeBaseUrl(voiceEndpointOverride)
+        val clampedTimeout = timeoutSeconds.coerceIn(
+            AppConfig.MIN_CUSTOM_TIMEOUT_SEC,
+            AppConfig.MAX_CUSTOM_TIMEOUT_SEC
+        )
+        val cleanHeaders = customHeaders
+            .map { CustomHeader(it.key.trim(), it.value.trim()) }
+            .filter { it.key.isNotEmpty() }
+
+        val headersJson = JSONArray()
+        cleanHeaders.forEach {
+            headersJson.put(JSONObject().put("key", it.key).put("value", it.value))
+        }
+
+        prefs.edit()
+            .putString(KEY_API_MODE, ApiMode.CUSTOM.id)
+            .putString(KEY_CUSTOM_BASE_URL, cleanedUrl)
+            .putString(KEY_CUSTOM_MODEL_ID, cleanedModel)
+            .putString(KEY_CUSTOM_PROTOCOL, protocol.id)
+            .putString(KEY_CUSTOM_HEADERS, headersJson.toString())
+            .putInt(KEY_CUSTOM_TIMEOUT_SEC, clampedTimeout)
+            .putString(KEY_CUSTOM_VOICE_ENDPOINT, cleanedVoiceUrl)
+            .apply()
+
+        when {
+            apiKey.isNotBlank() -> keyStore.saveSecret(SecureKeyStore.KEY_CUSTOM_API, apiKey.trim())
+            clearKeyIfBlank -> keyStore.removeSecret(SecureKeyStore.KEY_CUSTOM_API)
+        }
+
+        _config.update {
+            it.copy(
+                apiMode = ApiMode.CUSTOM,
+                customBaseUrl = cleanedUrl,
+                customModelId = cleanedModel,
+                customProtocol = protocol,
+                customHeaders = cleanHeaders,
+                customTimeoutSeconds = clampedTimeout,
+                customVoiceEndpointOverride = cleanedVoiceUrl,
                 hasCustomKey = keyStore.hasSecret(SecureKeyStore.KEY_CUSTOM_API)
             )
         }
@@ -123,6 +205,13 @@ class ConfigRepository(context: Context) {
         if (_config.value.provider == provider) {
             _config.update { it.copy(detectedModels = models) }
         }
+    }
+
+    fun saveCustomDetectedModels(models: List<String>) {
+        val arr = JSONArray()
+        models.forEach { arr.put(it) }
+        prefs.edit().putString(KEY_CUSTOM_DETECTED_MODELS, arr.toString()).apply()
+        _config.update { it.copy(customDetectedModels = models) }
     }
 
     fun setSelectedVoice(voiceId: String) {
@@ -148,6 +237,12 @@ class ConfigRepository(context: Context) {
         private const val KEY_API_MODE = "api_mode"
         private const val KEY_PROVIDER = "provider"
         private const val KEY_CUSTOM_BASE_URL = "custom_base_url"
+        private const val KEY_CUSTOM_MODEL_ID = "custom_model_id"
+        private const val KEY_CUSTOM_PROTOCOL = "custom_protocol"
+        private const val KEY_CUSTOM_HEADERS = "custom_headers"
+        private const val KEY_CUSTOM_TIMEOUT_SEC = "custom_timeout_sec"
+        private const val KEY_CUSTOM_VOICE_ENDPOINT = "custom_voice_endpoint"
+        private const val KEY_CUSTOM_DETECTED_MODELS = "custom_detected_models"
         private const val KEY_MODEL_PREFIX = "model_"
         private const val KEY_DETECTED_PREFIX = "detected_models_"
         private const val KEY_VOICE_ID = "selected_voice_id"

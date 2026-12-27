@@ -1,8 +1,10 @@
 package com.example.core.voice_engine
 
 import android.content.Context
+import com.example.core.config.ApiMode
 import com.example.core.config.AppConfig
 import com.example.core.config.ConfigRepository
+import com.example.core.config.CustomApiProtocol
 import com.example.core.config.VoiceProvider
 import com.example.core.personas.PersonaManager
 import com.example.core.voices.VoicePreviewPlayer
@@ -52,20 +54,30 @@ class VoiceSessionController(
         conversationContext: String = ""
     ): Boolean {
         previewPlayer.stop()
-        if (!config.provider.supportsLiveVoice) {
-            _callState.value = VoiceCallState.Error(
-                message = "Select Google Gemini or OpenAI in AI Provider for live voice.",
-                isAuthError = true
-            )
-            return false
-        }
         val apiKey = configRepository.getApiKey(config.provider, config.apiMode)
-        if (apiKey.isBlank()) {
-            _callState.value = VoiceCallState.Error(
-                message = "Add your ${config.provider.displayName} API key in AI Provider.",
-                isAuthError = true
-            )
-            return false
+        if (config.apiMode == ApiMode.DIRECT) {
+            if (!config.provider.supportsLiveVoice) {
+                _callState.value = VoiceCallState.Error(
+                    message = "Select Google Gemini or OpenAI in AI Provider for live voice.",
+                    isAuthError = true
+                )
+                return false
+            }
+            if (apiKey.isBlank()) {
+                _callState.value = VoiceCallState.Error(
+                    message = "Add your ${config.provider.displayName} API key in AI Provider.",
+                    isAuthError = true
+                )
+                return false
+            }
+        } else {
+            if (config.customBaseUrl.isBlank()) {
+                _callState.value = VoiceCallState.Error(
+                    message = "Configure a Base URL in AI Provider (Custom API).",
+                    isAuthError = true
+                )
+                return false
+            }
         }
 
         stopEngineOnly()
@@ -83,10 +95,22 @@ class VoiceSessionController(
         _isMuted.value = false
         _transcript.value = emptyList()
 
-        val engine = when (config.provider) {
-            VoiceProvider.GOOGLE_GEMINI -> GeminiLiveEngine(appContext)
-            VoiceProvider.OPENAI -> OpenAiRealtimeEngine(appContext)
-            VoiceProvider.ANTHROPIC, VoiceProvider.OPENROUTER -> return false
+        val engine: VoiceEngine = if (config.apiMode == ApiMode.CUSTOM) {
+            val isRealtimeWs = CustomApiProtocol.isRealtimeWebSocketUrl(config.customBaseUrl, config.customModelId)
+            val isGeminiLiveProxy = config.effectiveCustomProtocol == CustomApiProtocol.GOOGLE_GEMINI &&
+                config.customBaseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true) &&
+                AppConfig.isVoiceOnlyModel(VoiceProvider.GOOGLE_GEMINI, config.customModelId)
+            when {
+                isRealtimeWs -> OpenAiRealtimeEngine(appContext)
+                isGeminiLiveProxy -> GeminiLiveEngine(appContext)
+                else -> ThirdPartyVoiceEngine(appContext)
+            }
+        } else {
+            when (config.provider) {
+                VoiceProvider.GOOGLE_GEMINI -> GeminiLiveEngine(appContext)
+                VoiceProvider.OPENAI -> OpenAiRealtimeEngine(appContext)
+                VoiceProvider.ANTHROPIC, VoiceProvider.OPENROUTER -> return false
+            }
         }
         activeEngine = engine
 
@@ -100,7 +124,13 @@ class VoiceSessionController(
                 voice = voice,
                 systemInstruction = instruction,
                 outputVolume = config.outputVolume,
-                speechSpeed = config.speechSpeed
+                speechSpeed = config.speechSpeed,
+                customProtocol = config.customProtocol,
+                customHeaders = config.customHeaders,
+                timeoutSeconds = config.customTimeoutSeconds,
+                voiceEndpointOverride = config.customVoiceEndpointOverride,
+                fallbackOpenAiKey = configRepository.getDirectApiKey(VoiceProvider.OPENAI),
+                fallbackGeminiKey = configRepository.getDirectApiKey(VoiceProvider.GOOGLE_GEMINI)
             ),
             callbacks = object : VoiceEngineCallbacks {
                 override fun onStateChanged(state: VoiceCallState) {
@@ -155,6 +185,7 @@ class VoiceSessionController(
         when (engine) {
             is GeminiLiveEngine -> engine.release()
             is OpenAiRealtimeEngine -> engine.release()
+            is ThirdPartyVoiceEngine -> engine.release()
             else -> engine?.stop()
         }
         _inputAmplitude.value = 0f

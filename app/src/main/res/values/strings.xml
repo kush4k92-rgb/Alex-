@@ -50,6 +50,23 @@
     <string name="settings_persona">Persona</string>
     <string name="settings_save_connect">Save &amp; Connect</string>
 
+    <!-- Custom API / Add Provider -->
+    <string name="add_provider_title">Add Provider</string>
+    <string name="custom_optional">(Optional)</string>
+    <string name="custom_api_key_placeholder">Enter API key (optional...</string>
+    <string name="custom_base_url_placeholder">https://api.example.com/v1</string>
+    <string name="custom_model_id">Model ID</string>
+    <string name="custom_model_id_placeholder">Enter or discover Model ID</string>
+    <string name="custom_api_protocol">API Protocol</string>
+    <string name="custom_advanced_config">Advanced API Configuration</string>
+    <string name="custom_timeout_label">Request Timeout</string>
+    <string name="custom_voice_override_label">Voice / TTS Endpoint Override (Optional)</string>
+    <string name="custom_headers_label">Custom Headers</string>
+    <string name="custom_add_header">Add Header</string>
+    <string name="custom_test_button">Test</string>
+    <string name="custom_save_button">Save</string>
+    <string name="custom_no_models_hint">Tap the cyan refresh icon above to discover models, or type a Model ID manually.</string>
+
     <!-- Voice Studio -->
     <string name="studio_title">Voice Studio</string>
     <string name="studio_male">Male</string>
@@ -73,5 +90,7 @@
     <string name="cd_show_key">Toggle API key visibility</string>
     <string name="cd_paste_key">Paste API key from clipboard</string>
     <string name="cd_detect_models">Detect available models</string>
+    <string name="cd_open_model_list">Open discovered models list</string>
+    <string name="cd_remove_header">Remove header</string>
     <string name="cd_close">Close</string>
 </resources>

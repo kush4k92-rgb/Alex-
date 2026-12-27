@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.core.config.AppConfig
+import com.example.core.config.CustomApiProtocol
 import com.example.core.config.VoiceProvider
 import com.example.core.personas.PersonaManager
 import com.example.core.sessions.SessionRecord
@@ -110,5 +111,64 @@ class VesperCoreTest {
             tone[i + 1] = ((sample.toInt() shr 8) and 0xFF).toByte()
         }
         assertTrue(AudioPipeline.computeNormalizedRms(tone, tone.size) > 0.5f)
+    }
+
+    @Test
+    fun customApiProtocolNormalizesUrlsAndAutoDetectsProviders() {
+        // OpenRouter
+        assertEquals(
+            CustomApiProtocol.OPENAI_COMPATIBLE,
+            CustomApiProtocol.resolve(CustomApiProtocol.AUTO_DETECT, "https://openrouter.ai/api/v1")
+        )
+        assertEquals(
+            "https://openrouter.ai/api/v1",
+            CustomApiProtocol.openAiV1Root("https://openrouter.ai/api/v1/")
+        )
+        assertEquals(
+            "https://openrouter.ai/api/v1",
+            CustomApiProtocol.openAiV1Root("https://openrouter.ai")
+        )
+
+        // Groq & DeepSeek
+        assertEquals(
+            CustomApiProtocol.OPENAI_COMPATIBLE,
+            CustomApiProtocol.resolve(CustomApiProtocol.AUTO_DETECT, "https://api.groq.com/openai/v1")
+        )
+        assertEquals(
+            "https://api.groq.com/openai/v1",
+            CustomApiProtocol.openAiV1Root("https://api.groq.com/openai/v1/chat/completions")
+        )
+        assertEquals(
+            "https://api.deepseek.com/v1",
+            CustomApiProtocol.openAiV1Root("https://api.deepseek.com/")
+        )
+
+        // Ollama Local (keyless)
+        assertEquals(
+            CustomApiProtocol.OLLAMA_LOCAL,
+            CustomApiProtocol.resolve(CustomApiProtocol.AUTO_DETECT, "http://localhost:11434")
+        )
+        assertEquals(
+            "http://localhost:11434",
+            CustomApiProtocol.ollamaRoot("http://localhost:11434/v1/")
+        )
+        assertTrue(CustomApiProtocol.isLocalEndpoint("http://localhost:11434"))
+        assertTrue(CustomApiProtocol.isLocalEndpoint("http://127.0.0.1:1234/v1"))
+        assertFalse(CustomApiProtocol.isLocalEndpoint("https://api.deepseek.com/v1"))
+
+        // Gemini & Anthropic proxies
+        assertEquals(
+            CustomApiProtocol.GOOGLE_GEMINI,
+            CustomApiProtocol.resolve(CustomApiProtocol.AUTO_DETECT, "https://generativelanguage.googleapis.com/v1beta")
+        )
+        assertEquals(
+            CustomApiProtocol.ANTHROPIC_CLAUDE,
+            CustomApiProtocol.resolve(CustomApiProtocol.AUTO_DETECT, "https://api.anthropic.com")
+        )
+
+        // Realtime WebSocket detection
+        assertTrue(CustomApiProtocol.isRealtimeWebSocketUrl("wss://api.openai.com/v1/realtime", "gpt-4o-realtime"))
+        assertTrue(CustomApiProtocol.isRealtimeWebSocketUrl("https://api.openai.com/v1", "gpt-4o-realtime-preview"))
+        assertFalse(CustomApiProtocol.isRealtimeWebSocketUrl("https://openrouter.ai/api/v1", "openai/gpt-4o"))
     }
 }
