@@ -6,6 +6,7 @@ import com.vesper.assistant.core.config.ApiMode
 import com.vesper.assistant.core.config.AppConfig
 import com.vesper.assistant.core.config.ConfigRepository
 import com.vesper.assistant.core.config.CustomApiProtocol
+import com.vesper.assistant.core.config.ModelDetector
 import com.vesper.assistant.core.config.ProviderRouter
 import com.vesper.assistant.core.config.SavedProviderProfile
 import com.vesper.assistant.core.config.VoiceProvider
@@ -16,10 +17,16 @@ import com.vesper.assistant.core.phone_control.ToolCallResult
 import com.vesper.assistant.core.voices.VoicePreviewPlayer
 import com.vesper.assistant.core.voices.VoiceProfile
 import com.vesper.assistant.core.voices.VoiceRegistry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 /**
  * Coordinates live streaming voice sessions and studio voice previews.
@@ -57,9 +64,16 @@ class VoiceSessionController(
     private val _failoverNotice = MutableStateFlow<String?>(null)
     val failoverNotice: StateFlow<String?> = _failoverNotice.asStateFlow()
 
+    private val _toolsUnavailableWarning = MutableStateFlow<String?>(null)
+    val toolsUnavailableWarning: StateFlow<String?> = _toolsUnavailableWarning.asStateFlow()
+
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var liveModelResolveJob: Job? = null
+
     private val _isAutomationPaused = MutableStateFlow(false)
     private var isPhoneCallPaused: Boolean = false
-    private var isMediaEchoGuardActive: Boolean = false
+
+    fun isAssistantSpeakingNow(): Boolean = _callState.value == VoiceCallState.Speaking
 
     private var candidateQueue: List<SavedProviderProfile> = emptyList()
     private var activeCandidateIndex: Int = 0
@@ -88,8 +102,8 @@ class VoiceSessionController(
         VesperVoiceForegroundService.setOnPhoneCallStateChanged { inCall ->
             setPhoneCallPaused(inCall)
         }
-        VesperVoiceForegroundService.setOnExternalMediaPlaybackChanged { playing ->
-            setMediaEchoGuardActive(playing)
+        com.vesper.assistant.core.phone_control.VesperControlOverlayService.setOnMuteToggleRequested {
+            if (_callState.value.isActive) toggleMute()
         }
     }
 
@@ -119,6 +133,7 @@ class VoiceSessionController(
     ): Boolean {
         previewPlayer.stop()
         _failoverNotice.value = null
+        _toolsUnavailableWarning.value = null
         _isAutomationPaused.value = false
         sessionConfigSnapshot = config
         sessionContextSummary = conversationContext
@@ -198,6 +213,7 @@ class VoiceSessionController(
         overrideApiKey: String? = null
     ) {
         stopEngineOnly(resetCallState = false)
+        _toolsUnavailableWarning.value = null
 
         if (isFailover) {
             _failoverNotice.value = ProviderRouter.failoverLabel(profile)
@@ -270,95 +286,123 @@ class VoiceSessionController(
         activeEngine = engine
         val currentIdx = activeCandidateIndex
 
-        engine.start(
-            config = VoiceEngineConfig(
-                apiMode = if (profile.apiMode == ApiMode.DIRECT && !profile.directProvider.supportsLiveVoice) {
-                    ApiMode.CUSTOM
-                } else {
-                    profile.apiMode
-                },
-                provider = profile.directProvider,
-                customBaseUrl = effectiveBaseUrl,
-                model = if (profile.apiMode == ApiMode.DIRECT && !profile.directProvider.supportsLiveVoice) {
-                    profile.resolveChatModel()
-                } else {
-                    profile.resolveVoiceModel()
-                },
-                apiKey = apiKey,
-                voice = voice,
-                systemInstruction = instruction,
-                outputVolume = config.outputVolume,
-                speechSpeed = config.speechSpeed,
-                customProtocol = if (profile.apiMode == ApiMode.DIRECT && !profile.directProvider.supportsLiveVoice) {
-                    profile.effectiveProtocol
-                } else {
-                    profile.protocol
-                },
-                customHeaders = profile.customHeaders,
-                timeoutSeconds = profile.timeoutSeconds,
-                voiceEndpointOverride = hybridVoiceOverride,
-                fallbackOpenAiKey = fallbackOpenAiKey,
-                fallbackGeminiKey = fallbackGeminiKey
-            ),
-            callbacks = object : VoiceEngineCallbacks {
-                override fun onStateChanged(state: VoiceCallState) {
-                    if (engine !== activeEngine) return
-                    if (state is VoiceCallState.Listening || state is VoiceCallState.Speaking) {
-                        providerRouter.clearCooldown(profile.id)
+        val requestedLiveModel = if (profile.apiMode == ApiMode.DIRECT && !profile.directProvider.supportsLiveVoice) {
+            profile.resolveChatModel()
+        } else {
+            profile.resolveVoiceModel()
+        }
+
+        val engineConfig = VoiceEngineConfig(
+            apiMode = if (profile.apiMode == ApiMode.DIRECT && !profile.directProvider.supportsLiveVoice) {
+                ApiMode.CUSTOM
+            } else {
+                profile.apiMode
+            },
+            provider = profile.directProvider,
+            customBaseUrl = effectiveBaseUrl,
+            model = requestedLiveModel,
+            apiKey = apiKey,
+            voice = voice,
+            systemInstruction = instruction,
+            outputVolume = config.outputVolume,
+            speechSpeed = config.speechSpeed,
+            customProtocol = if (profile.apiMode == ApiMode.DIRECT && !profile.directProvider.supportsLiveVoice) {
+                profile.effectiveProtocol
+            } else {
+                profile.protocol
+            },
+            customHeaders = profile.customHeaders,
+            timeoutSeconds = profile.timeoutSeconds,
+            voiceEndpointOverride = hybridVoiceOverride,
+            fallbackOpenAiKey = fallbackOpenAiKey,
+            fallbackGeminiKey = fallbackGeminiKey,
+            apiVersion = "v1beta"
+        )
+
+        val callbacks = object : VoiceEngineCallbacks {
+            override fun onStateChanged(state: VoiceCallState) {
+                if (engine !== activeEngine) return
+                if (state is VoiceCallState.Listening || state is VoiceCallState.Speaking) {
+                    providerRouter.clearCooldown(profile.id)
+                }
+                if (state is VoiceCallState.Error) {
+                    providerRouter.markExhausted(profile.id, state.message)
+                    val nextIdx = currentIdx + 1
+                    val cfg = sessionConfigSnapshot
+                    if (cfg != null && nextIdx < candidateQueue.size) {
+                        activeCandidateIndex = nextIdx
+                        launchCandidate(candidateQueue[nextIdx], cfg, isFailover = true)
+                        return
                     }
-                    if (state is VoiceCallState.Error) {
-                        providerRouter.markExhausted(profile.id, state.message)
-                        val nextIdx = currentIdx + 1
-                        val cfg = sessionConfigSnapshot
-                        if (cfg != null && nextIdx < candidateQueue.size) {
-                            activeCandidateIndex = nextIdx
-                            launchCandidate(candidateQueue[nextIdx], cfg, isFailover = true)
-                            return
-                        }
-                    }
-                    _callState.value = state
-                    updateForegroundServiceNotification(state)
                 }
+                _callState.value = state
+                updateForegroundServiceNotification(state)
+            }
 
-                override fun onUserTranscript(text: String, append: Boolean, isFinal: Boolean) {
-                    if (engine !== activeEngine) return
-                    updateTranscript(TranscriptRole.USER, text, append, isFinal)
-                }
+            override fun onUserTranscript(text: String, append: Boolean, isFinal: Boolean) {
+                if (engine !== activeEngine) return
+                updateTranscript(TranscriptRole.USER, text, append, isFinal)
+            }
 
-                override fun onAssistantTranscript(text: String, append: Boolean, isFinal: Boolean) {
-                    if (engine !== activeEngine) return
-                    updateTranscript(TranscriptRole.ASSISTANT, text, append, isFinal)
-                }
+            override fun onAssistantTranscript(text: String, append: Boolean, isFinal: Boolean) {
+                if (engine !== activeEngine) return
+                updateTranscript(TranscriptRole.ASSISTANT, text, append, isFinal)
+            }
 
-                override fun onInputAmplitude(level: Float) {
-                    if (engine !== activeEngine) return
-                    _inputAmplitude.value = level
-                }
+            override fun onInputAmplitude(level: Float) {
+                if (engine !== activeEngine) return
+                _inputAmplitude.value = level
+            }
 
-                override fun onOutputAmplitude(level: Float) {
-                    if (engine !== activeEngine) return
-                    _outputAmplitude.value = level
-                }
+            override fun onOutputAmplitude(level: Float) {
+                if (engine !== activeEngine) return
+                _outputAmplitude.value = level
+            }
 
-                override fun onBargeIn() {
-                    if (engine !== activeEngine) return
-                    _bargeInPulse.value = System.currentTimeMillis()
-                    finalizePartial(TranscriptRole.ASSISTANT)
-                }
+            override fun onBargeIn() {
+                if (engine !== activeEngine) return
+                _bargeInPulse.value = System.currentTimeMillis()
+                finalizePartial(TranscriptRole.ASSISTANT)
+            }
 
-                override fun onToolCall(request: ToolCallRequest, respond: (ToolCallResult) -> Unit) {
-                    if (engine !== activeEngine) return
-                    val handler = toolCallHandler
-                    if (handler != null) {
-                        handler(request, respond)
-                    } else {
-                        respond(ToolCallResult(request.callId, request.name, false, "Device control handler unavailable."))
-                    }
+            override fun onToolCall(request: ToolCallRequest, respond: (ToolCallResult) -> Unit) {
+                if (engine !== activeEngine) return
+                val handler = toolCallHandler
+                if (handler != null) {
+                    handler(request, respond)
+                } else {
+                    respond(ToolCallResult(request.callId, request.name, false, "Device control handler unavailable."))
                 }
             }
-        )
+
+            override fun onToolsUnavailableWarning(message: String?) {
+                if (engine !== activeEngine) return
+                _toolsUnavailableWarning.value = message
+            }
+        }
+
+        if (engine is GeminiLiveEngine) {
+            val cached = ModelDetector.getCachedBestLiveModel(apiKey, effectiveBaseUrl)
+            if (cached != null) {
+                engine.start(engineConfig.copy(model = cached.modelId, apiVersion = cached.apiVersion), callbacks)
+                if (isPhoneCallPaused) engine.setPhoneCallPaused(true)
+            } else {
+                _callState.value = VoiceCallState.Connecting
+                liveModelResolveJob?.cancel()
+                liveModelResolveJob = controllerScope.launch {
+                    val detected = ModelDetector.detectVerifiedGeminiLiveModel(apiKey, effectiveBaseUrl)
+                    if (engine !== activeEngine) return@launch
+                    val finalModel = detected?.modelId ?: requestedLiveModel
+                    val finalVersion = detected?.apiVersion ?: "v1beta"
+                    engine.start(engineConfig.copy(model = finalModel, apiVersion = finalVersion), callbacks)
+                    if (isPhoneCallPaused) engine.setPhoneCallPaused(true)
+                }
+            }
+            return
+        }
+
+        engine.start(config = engineConfig, callbacks = callbacks)
         if (isPhoneCallPaused) engine.setPhoneCallPaused(true)
-        if (isMediaEchoGuardActive) engine.setMediaEchoGuardActive(true)
     }
 
     /**
@@ -385,6 +429,8 @@ class VoiceSessionController(
     }
 
     private fun stopEngineOnly(resetCallState: Boolean = true) {
+        liveModelResolveJob?.cancel()
+        liveModelResolveJob = null
         val engine = activeEngine
         activeEngine = null
         when (engine) {
@@ -397,6 +443,7 @@ class VoiceSessionController(
         _outputAmplitude.value = 0f
         _isMuted.value = false
         if (resetCallState) {
+            _toolsUnavailableWarning.value = null
             _callState.value = VoiceCallState.Idle
             VesperVoiceForegroundService.stop(appContext)
         }
@@ -416,9 +463,8 @@ class VoiceSessionController(
         updateForegroundServiceNotification()
     }
 
-    fun setMediaEchoGuardActive(active: Boolean) {
-        isMediaEchoGuardActive = active
-        activeEngine?.setMediaEchoGuardActive(active)
+    fun setMediaEchoGuardActive(@Suppress("UNUSED_PARAMETER") active: Boolean) {
+        // No-op: live voice mic stays continuous during external media playback.
     }
 
     fun speakConfirmation(text: String) {
@@ -448,6 +494,7 @@ class VoiceSessionController(
         val next = !_isMuted.value
         _isMuted.value = next
         activeEngine?.setMuted(next)
+        com.vesper.assistant.core.phone_control.VesperControlOverlayService.updateMicMutedState(next)
         if (next) _inputAmplitude.value = 0f
         updateForegroundServiceNotification()
     }
@@ -554,9 +601,12 @@ class VoiceSessionController(
 
     fun release() {
         _isAutomationPaused.value = false
+        _toolsUnavailableWarning.value = null
+        liveModelResolveJob?.cancel()
         networkMonitor.stop()
         stopEngineOnly()
         VesperVoiceForegroundService.stop(appContext)
         previewPlayer.release()
+        controllerScope.cancel()
     }
 }

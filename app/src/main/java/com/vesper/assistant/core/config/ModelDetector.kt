@@ -9,7 +9,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+data class VerifiedLiveModel(
+    val modelId: String,
+    val apiVersion: String = "v1beta"
+)
 
 sealed interface ModelDetectResult {
     data class Success(
@@ -24,6 +31,65 @@ sealed interface ModelDetectResult {
 object ModelDetector {
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    private val verifiedLiveCache = ConcurrentHashMap<String, List<VerifiedLiveModel>>()
+
+    private fun liveCacheKey(apiKey: String, customBaseUrl: String): String {
+        val raw = "${customBaseUrl.trim().trimEnd('/')}|${apiKey.trim()}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun getCachedBestLiveModel(apiKey: String, customBaseUrl: String = ""): VerifiedLiveModel? =
+        verifiedLiveCache[liveCacheKey(apiKey, customBaseUrl)]?.firstOrNull()
+
+    fun cacheVerifiedLiveModels(apiKey: String, customBaseUrl: String = "", models: List<VerifiedLiveModel>) {
+        if (models.isNotEmpty()) {
+            verifiedLiveCache[liveCacheKey(apiKey, customBaseUrl)] = models
+        }
+    }
+
+    /**
+     * Dynamically queries Gemini's /v1beta/models (falling back to /v1alpha/models if empty)
+     * and returns only models explicitly declaring "bidiGenerateContent" in supportedGenerationMethods.
+     */
+    suspend fun detectVerifiedGeminiLiveModel(
+        apiKey: String,
+        customBaseUrl: String = ""
+    ): VerifiedLiveModel? = withContext(Dispatchers.IO) {
+        val trimmedKey = apiKey.trim()
+        if (trimmedKey.isEmpty()) return@withContext null
+
+        getCachedBestLiveModel(trimmedKey, customBaseUrl)?.let { return@withContext it }
+
+        val root = if (customBaseUrl.isNotBlank()) {
+            customBaseUrl.trim().trimEnd('/').removeSuffix("/v1beta").removeSuffix("/v1alpha").removeSuffix("/v1")
+        } else {
+            "https://generativelanguage.googleapis.com"
+        }
+        val encoded = URLEncoder.encode(trimmedKey, "UTF-8")
+        val client = buildClient(12)
+
+        for (version in listOf("v1beta", "v1alpha")) {
+            try {
+                val req = Request.Builder()
+                    .url("$root/$version/models?pageSize=200&key=$encoded")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val body = resp.body?.string().orEmpty()
+                    val verified = parseGeminiBidiLiveModels(body, apiVersion = version)
+                    if (verified.isNotEmpty()) {
+                        cacheVerifiedLiveModels(trimmedKey, customBaseUrl, verified)
+                        return@withContext verified.first()
+                    }
+                }
+            } catch (_: Exception) {
+                // Try next API version cleanly
+            }
+        }
+        null
+    }
 
     private fun buildClient(timeoutSeconds: Int): OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(minOf(timeoutSeconds, 20).toLong(), TimeUnit.SECONDS)
@@ -405,6 +471,37 @@ object ModelDetector {
             503 -> err ?: "Provider temporarily unavailable (HTTP 503)."
             else -> err ?: "Request failed (HTTP $code)."
         }
+    }
+
+    fun parseGeminiBidiLiveModels(json: String, apiVersion: String = "v1beta"): List<VerifiedLiveModel> = try {
+        val arr = JSONObject(json).optJSONArray("models") ?: return emptyList()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name").removePrefix("models/").trim()
+                if (name.isEmpty()) continue
+                val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                val supportsBidi = (0 until methods.length()).any {
+                    methods.optString(it).equals("bidiGenerateContent", ignoreCase = true)
+                }
+                if (supportsBidi) {
+                    add(VerifiedLiveModel(modelId = name, apiVersion = apiVersion))
+                }
+            }
+        }.distinctBy { it.modelId }.sortedByDescending { item ->
+            val lower = item.modelId.lowercase()
+            when {
+                lower.contains("native-audio") && lower.contains("2.5") -> 120
+                lower.contains("native-audio") -> 110
+                lower.contains("live") -> 100
+                lower.contains("2.5-flash") -> 90
+                lower.contains("2.0-flash") -> 80
+                lower.contains("flash") -> 70
+                else -> 40
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
     }
 
     private fun parseGeminiModels(json: String): List<String> = try {

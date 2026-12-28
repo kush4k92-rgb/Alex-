@@ -94,6 +94,11 @@ class VesperAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         _isConnected.value = true
         instance = this
+        refreshKeyboardState()
+        val initialPkg = try { rootInActiveWindow?.packageName?.toString() } catch (_: Exception) { null }
+        if (!initialPkg.isNullOrBlank() && initialPkg != packageName) {
+            _currentPackageName.value = initialPkg
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

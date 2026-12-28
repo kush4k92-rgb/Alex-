@@ -65,7 +65,6 @@ class ThirdPartyVoiceEngine(
     private val isMuted = AtomicBoolean(false)
     private val isAutomationPaused = AtomicBoolean(false)
     private val isPhoneCallPaused = AtomicBoolean(false)
-    private val isMediaEchoGuard = AtomicBoolean(false)
     private val isSpeaking = AtomicBoolean(false)
     private val isProcessingTurn = AtomicBoolean(false)
     private val bargeInFrames = AtomicInteger(0)
@@ -129,7 +128,6 @@ class ThirdPartyVoiceEngine(
         pipeline.setOutputVolume(outputVolume)
         pipeline.setSpeechSpeed(speechSpeed)
         pipeline.setCallPaused(isPhoneCallPaused.get())
-        pipeline.setMediaEchoGuard(isMediaEchoGuard.get())
         if (!pipeline.start()) {
             callbacks.onStateChanged(VoiceCallState.Error("Microphone unavailable. Check permission."))
             return
@@ -408,9 +406,8 @@ class ThirdPartyVoiceEngine(
         }
     }
 
-    override fun setMediaEchoGuardActive(active: Boolean) {
-        isMediaEchoGuard.set(active)
-        audioPipeline?.setMediaEchoGuard(active)
+    override fun setMediaEchoGuardActive(@Suppress("UNUSED_PARAMETER") active: Boolean) {
+        // No-op: live voice mic stays continuous during external media playback.
     }
 
     override fun speakText(text: String) {

@@ -48,6 +48,7 @@ class GeminiLiveEngine(
     private var activeConfig: VoiceEngineConfig? = null
     private var callbacks: VoiceEngineCallbacks? = null
     private var reconnectJob: Job? = null
+    private var setupTimeoutJob: Job? = null
 
     private val isStopped = AtomicBoolean(true)
     private val isSetupComplete = AtomicBoolean(false)
@@ -55,7 +56,8 @@ class GeminiLiveEngine(
     private val isMuted = AtomicBoolean(false)
     private val isAutomationPaused = AtomicBoolean(false)
     private val isPhoneCallPaused = AtomicBoolean(false)
-    private val isMediaEchoGuard = AtomicBoolean(false)
+    private val includeToolsOnSetup = AtomicBoolean(true)
+    private val retriedWithoutTools = AtomicBoolean(false)
     @Volatile private var outputVolume: Float = 1.0f
     @Volatile private var speechSpeed: Float = 1.0f
     private val bargeInFrames = AtomicInteger(0)
@@ -70,28 +72,20 @@ class GeminiLiveEngine(
         this.isSetupComplete.set(false)
         this.isAssistantSpeaking.set(false)
         this.isAutomationPaused.set(false)
+        this.includeToolsOnSetup.set(true)
+        this.retriedWithoutTools.set(false)
         this.bargeInFrames.set(0)
         this.reconnectAttempts.set(0)
         this.outputVolume = config.outputVolume.coerceIn(0f, 1f)
         this.speechSpeed = config.speechSpeed.coerceIn(0.75f, 1.50f)
 
+        callbacks.onToolsUnavailableWarning(null)
         callbacks.onStateChanged(VoiceCallState.Connecting)
         connectWebSocket(config)
     }
 
-    private fun buildWebSocketUrl(config: VoiceEngineConfig): String {
-        val encodedKey = URLEncoder.encode(config.apiKey.trim(), "UTF-8")
-        if (config.apiMode == ApiMode.CUSTOM && config.customBaseUrl.isNotBlank()) {
-            val wsBase = config.customBaseUrl
-                .trim()
-                .trimEnd('/')
-                .replaceFirst(Regex("^https://"), "wss://")
-                .replaceFirst(Regex("^http://"), "ws://")
-            return "$wsBase/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encodedKey"
-        }
-        return "wss://generativelanguage.googleapis.com/ws/" +
-            "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$encodedKey"
-    }
+    private fun buildWebSocketUrl(config: VoiceEngineConfig): String =
+        buildGeminiLiveWsUrl(config.apiKey, config.customBaseUrl, config.apiMode, config.apiVersion)
 
     private fun connectWebSocket(config: VoiceEngineConfig) {
         if (isStopped.get()) return
@@ -104,7 +98,8 @@ class GeminiLiveEngine(
                     return
                 }
                 reconnectAttempts.set(0)
-                sendSetupPayload(webSocket, config)
+                startSetupTimeout()
+                sendSetupPayload(webSocket, config, includeTools = includeToolsOnSetup.get())
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -121,7 +116,17 @@ class GeminiLiveEngine(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (isStopped.get()) return
+                setupTimeoutJob?.cancel()
                 val setupFailed = !isSetupComplete.get()
+                if (setupFailed && (code == 1007 || code == 1008) && includeToolsOnSetup.get() && retriedWithoutTools.compareAndSet(false, true)) {
+                    Log.w(TAG, "Gemini Live setup rejected with tools (code=$code, reason=$reason). Retrying once without tools.")
+                    includeToolsOnSetup.set(false)
+                    scope.launch {
+                        delay(200L)
+                        if (!isStopped.get()) connectWebSocket(config)
+                    }
+                    return
+                }
                 val fatalCloseCode = code == 1002 || code == 1003 || code == 1007 || code == 1008
                 val isConfigReason = reason.contains("key", ignoreCase = true) ||
                     reason.contains("permission", ignoreCase = true) ||
@@ -134,16 +139,18 @@ class GeminiLiveEngine(
                 when {
                     fatalCloseCode || isConfigReason -> {
                         stopInternal(emitIdle = false)
+                        val conciseReason = reason.trim().take(80)
+                        val detail = if (conciseReason.isNotEmpty()) "Live Error $code: $conciseReason" else "Live Error $code"
                         val msg = when {
                             code == 1008 || reason.contains("key", ignoreCase = true) ||
                                 reason.contains("permission", ignoreCase = true) ->
-                                "Your API key was rejected or lacks Live Voice access. Update it in AI Provider."
+                                "$detail. Check API key or Live Voice access in AI Provider."
                             code == 1007 || reason.contains("model", ignoreCase = true) ||
                                 reason.contains("not found", ignoreCase = true) ->
-                                "Selected voice model isn't supported for live calls. Choose a Live model in AI Provider."
+                                "$detail. Choose a supported Live model in AI Provider."
                             code == 1002 || code == 1003 ->
-                                "This endpoint doesn't support live voice streaming. Switch to Direct API in AI Provider."
-                            else -> "Voice session couldn't start. Check your AI Provider settings."
+                                "$detail. Switch to Direct API in AI Provider."
+                            else -> "$detail. Check AI Provider settings."
                         }
                         callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = true))
                     }
@@ -202,7 +209,30 @@ class GeminiLiveEngine(
         })
     }
 
-    private fun sendSetupPayload(ws: WebSocket, config: VoiceEngineConfig) {
+    private fun startSetupTimeout() {
+        setupTimeoutJob?.cancel()
+        setupTimeoutJob = scope.launch {
+            delay(SETUP_TIMEOUT_MS)
+            if (!isStopped.get() && !isSetupComplete.get()) {
+                val cfg = activeConfig
+                if (cfg != null && includeToolsOnSetup.get() && retriedWithoutTools.compareAndSet(false, true)) {
+                    includeToolsOnSetup.set(false)
+                    try { webSocket?.close(1000, "Retry without tools") } catch (_: Exception) {}
+                    webSocket = null
+                    connectWebSocket(cfg)
+                    return@launch
+                }
+                stopInternal(emitIdle = false)
+                callbacks?.onStateChanged(
+                    VoiceCallState.Error(
+                        "Live setup timed out (8s). Check your network or select a verified Live model in AI Provider."
+                    )
+                )
+            }
+        }
+    }
+
+    private fun sendSetupPayload(ws: WebSocket, config: VoiceEngineConfig, includeTools: Boolean) {
         val modelPath = if (config.model.startsWith("models/")) config.model else "models/${config.model}"
         val setupJson = JSONObject().apply {
             put("setup", JSONObject().apply {
@@ -230,7 +260,9 @@ class GeminiLiveEngine(
                         put("prefixPaddingMs", 280)
                     })
                 })
-                put("tools", VesperToolRegistry.toGeminiToolsArray())
+                if (includeTools) {
+                    put("tools", VesperToolRegistry.toGeminiToolsArray())
+                }
             })
         }
         ws.send(setupJson.toString())
@@ -241,20 +273,44 @@ class GeminiLiveEngine(
         val root = try { JSONObject(rawJson) } catch (_: Exception) { return }
 
         if (root.has("error")) {
+            setupTimeoutJob?.cancel()
+            setupTimeoutJob = null
             val err = root.optJSONObject("error")
             val code = err?.optInt("code", 0) ?: 0
             val msg = err?.optString("message").orEmpty().ifBlank { "Voice API error." }
+            if (!isSetupComplete.get() && code in listOf(400, 1007, 1008) &&
+                includeToolsOnSetup.get() && retriedWithoutTools.compareAndSet(false, true)
+            ) {
+                val cfg = activeConfig
+                if (cfg != null) {
+                    Log.w(TAG, "Gemini Live error frame before setupComplete (code=$code): $msg. Retrying once without tools.")
+                    includeToolsOnSetup.set(false)
+                    try { webSocket?.close(1000, "Retry without tools") } catch (_: Exception) {}
+                    webSocket = null
+                    scope.launch {
+                        delay(200L)
+                        if (!isStopped.get()) connectWebSocket(cfg)
+                    }
+                    return
+                }
+            }
             if (code == 429 || code == 503) {
                 scheduleReconnect()
             } else {
                 stopInternal(emitIdle = false)
-                callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = code in listOf(400, 401, 403)))
+                val concise = if (code > 0) "Live Error $code: ${msg.take(90)}" else msg.take(110)
+                callbacks?.onStateChanged(VoiceCallState.Error(concise, isAuthError = code in listOf(400, 401, 403)))
             }
             return
         }
 
         if (root.has("setupComplete")) {
+            setupTimeoutJob?.cancel()
+            setupTimeoutJob = null
             if (isSetupComplete.compareAndSet(false, true)) {
+                if (!includeToolsOnSetup.get()) {
+                    callbacks?.onToolsUnavailableWarning(TOOLS_UNAVAILABLE_WARNING)
+                }
                 startAudioPipelineIfNeeded()
                 callbacks?.onStateChanged(VoiceCallState.Listening)
             }
@@ -422,7 +478,6 @@ class GeminiLiveEngine(
         )
         pipeline.setMuted(isMuted.get())
         pipeline.setCallPaused(isPhoneCallPaused.get())
-        pipeline.setMediaEchoGuard(isMediaEchoGuard.get())
         pipeline.setOutputVolume(outputVolume)
         pipeline.setSpeechSpeed(speechSpeed)
         if (!pipeline.start()) {
@@ -471,9 +526,8 @@ class GeminiLiveEngine(
         }
     }
 
-    override fun setMediaEchoGuardActive(active: Boolean) {
-        isMediaEchoGuard.set(active)
-        audioPipeline?.setMediaEchoGuard(active)
+    override fun setMediaEchoGuardActive(@Suppress("UNUSED_PARAMETER") active: Boolean) {
+        // No-op: live voice mic stays continuous during external media playback.
     }
 
     override fun speakText(text: String) {
@@ -539,6 +593,8 @@ class GeminiLiveEngine(
         if (isStopped.getAndSet(true)) return
         reconnectJob?.cancel()
         reconnectJob = null
+        setupTimeoutJob?.cancel()
+        setupTimeoutJob = null
         isSetupComplete.set(false)
         isAssistantSpeaking.set(false)
         isAutomationPaused.set(false)
@@ -562,9 +618,31 @@ class GeminiLiveEngine(
         private const val TAG = "GeminiLiveEngine"
         private const val MAX_RECONNECT_ATTEMPTS = 3
         private const val MAX_PAUSED_RECONNECT_ATTEMPTS = 8
+        private const val SETUP_TIMEOUT_MS = 8_000L
         private const val VAD_SILENCE_DURATION_MS = 800
         private const val BARGE_IN_RMS_THRESHOLD = 0.055f
         private const val BARGE_IN_FRAMES_REQUIRED = 4
+        const val TOOLS_UNAVAILABLE_WARNING = "Voice active • Phone control tools unavailable on this model"
+
+        fun buildGeminiLiveWsUrl(
+            apiKey: String,
+            customBaseUrl: String,
+            apiMode: ApiMode,
+            apiVersion: String = "v1beta"
+        ): String {
+            val encodedKey = URLEncoder.encode(apiKey.trim(), "UTF-8")
+            val version = if (apiVersion == "v1alpha") "v1alpha" else "v1beta"
+            if (apiMode == ApiMode.CUSTOM && customBaseUrl.isNotBlank()) {
+                val wsBase = customBaseUrl
+                    .trim()
+                    .trimEnd('/')
+                    .replaceFirst(Regex("^https://"), "wss://")
+                    .replaceFirst(Regex("^http://"), "ws://")
+                return "$wsBase/ws/google.ai.generativelanguage.$version.GenerativeService.BidiGenerateContent?key=$encodedKey"
+            }
+            return "wss://generativelanguage.googleapis.com/ws/" +
+                "google.ai.generativelanguage.$version.GenerativeService.BidiGenerateContent?key=$encodedKey"
+        }
 
         fun buildToolResponseJson(callId: String, name: String, resultText: String): JSONObject =
             JSONObject().put(

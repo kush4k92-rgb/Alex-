@@ -58,7 +58,8 @@ data class VoiceEngineConfig(
     val timeoutSeconds: Int = AppConfig.DEFAULT_CUSTOM_TIMEOUT_SEC,
     val voiceEndpointOverride: String = "",
     val fallbackOpenAiKey: String = "",
-    val fallbackGeminiKey: String = ""
+    val fallbackGeminiKey: String = "",
+    val apiVersion: String = "v1beta"
 )
 
 interface VoiceEngineCallbacks {
@@ -69,6 +70,7 @@ interface VoiceEngineCallbacks {
     fun onOutputAmplitude(level: Float)
     fun onBargeIn()
     fun onToolCall(request: ToolCallRequest, respond: (ToolCallResult) -> Unit) {}
+    fun onToolsUnavailableWarning(message: String?) {}
 }
 
 interface VoiceEngine {

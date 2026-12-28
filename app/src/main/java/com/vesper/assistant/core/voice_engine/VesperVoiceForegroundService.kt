@@ -13,10 +13,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioManager
-import android.media.AudioPlaybackConfiguration
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.IBinder
 import android.telephony.PhoneStateListener
 import android.telephony.TelephonyCallback
@@ -41,9 +38,7 @@ class VesperVoiceForegroundService : Service() {
     private var telephonyCallback: Any? = null
     @Suppress("DEPRECATION")
     private var legacyPhoneListener: PhoneStateListener? = null
-    private var playbackCallback: Any? = null
     private var lastInCallState: Boolean = false
-    private var lastMediaPlayingState: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -52,7 +47,6 @@ class VesperVoiceForegroundService : Service() {
         instance = this
         ensureNotificationChannel()
         registerCallStateObserver()
-        registerMediaPlaybackObserver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -79,7 +73,6 @@ class VesperVoiceForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        unregisterMediaPlaybackObserver()
         unregisterCallStateObserver()
         if (instance === this) instance = null
         super.onDestroy()
@@ -172,45 +165,6 @@ class VesperVoiceForegroundService : Service() {
         }
     }
 
-    private fun registerMediaPlaybackObserver() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        try {
-            val cb = object : AudioManager.AudioPlaybackCallback() {
-                override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
-                    val hasExternalMedia = configs.orEmpty().any { cfg ->
-                        isExternalMediaUsage(cfg.audioAttributes?.usage)
-                    } || audio.isMusicActive
-                    dispatchMediaPlaybackState(hasExternalMedia)
-                }
-            }
-            audio.registerAudioPlaybackCallback(cb, Handler(Looper.getMainLooper()))
-            playbackCallback = cb
-            dispatchMediaPlaybackState(audio.isMusicActive)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun unregisterMediaPlaybackObserver() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        try {
-            (playbackCallback as? AudioManager.AudioPlaybackCallback)?.let {
-                audio.unregisterAudioPlaybackCallback(it)
-            }
-        } catch (_: Exception) {
-        } finally {
-            playbackCallback = null
-        }
-    }
-
-    private fun dispatchMediaPlaybackState(playing: Boolean) {
-        if (playing != lastMediaPlayingState) {
-            lastMediaPlayingState = playing
-            mediaPlaybackStateListener?.invoke(playing)
-        }
-    }
-
     private fun handleCallState(telephonyState: Int) {
         val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val inCall = telephonyState != TelephonyManager.CALL_STATE_IDLE ||
@@ -284,9 +238,6 @@ class VesperVoiceForegroundService : Service() {
         @Volatile
         private var phoneCallStateListener: ((inCall: Boolean) -> Unit)? = null
 
-        @Volatile
-        private var mediaPlaybackStateListener: ((playing: Boolean) -> Unit)? = null
-
         fun setOnEndCallRequested(listener: (() -> Unit)?) {
             endCallListener = listener
         }
@@ -295,13 +246,24 @@ class VesperVoiceForegroundService : Service() {
             phoneCallStateListener = listener
         }
 
-        fun setOnExternalMediaPlaybackChanged(listener: ((playing: Boolean) -> Unit)?) {
-            mediaPlaybackStateListener = listener
+        /**
+         * Kept as a safe no-op for caller compatibility. External media must never gate live mic capture;
+         * only OfflineCommandRouter pauses local auto-triggers while isExternalMediaPlaying(context) is true.
+         */
+        fun setOnExternalMediaPlaybackChanged(@Suppress("UNUSED_PARAMETER") listener: ((playing: Boolean) -> Unit)?) {
+            // No-op by design.
+        }
+
+        fun isExternalMediaPlaying(context: Context): Boolean = try {
+            val audio = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            audio?.isMusicActive == true
+        } catch (_: Exception) {
+            false
         }
 
         /**
          * Pure helper classifying external media playback usages (YouTube, Spotify, Reels, Chrome video).
-         * Ignores USAGE_VOICE_COMMUNICATION so VESPER's own voice track does not self-trigger echo guard.
+         * Ignores USAGE_VOICE_COMMUNICATION so VESPER's own voice track does not self-trigger.
          */
         fun isExternalMediaUsage(usage: Int?): Boolean = when (usage) {
             AudioAttributes.USAGE_MEDIA,

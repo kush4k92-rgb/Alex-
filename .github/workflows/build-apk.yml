@@ -103,6 +103,10 @@ jobs:
             exit 1
           fi
 
+      - name: Run JVM & Robolectric unit tests
+        shell: bash
+        run: gradle :app:testDebugUnitTest --no-daemon
+
       - name: Build debug APK
         shell: bash
         run: gradle :app:assembleDebug --stacktrace --no-daemon

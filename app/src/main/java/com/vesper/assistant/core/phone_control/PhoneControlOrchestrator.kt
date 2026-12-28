@@ -101,7 +101,8 @@ class PhoneControlOrchestrator private constructor(
         candidates: List<SavedProviderProfile>,
         resolveApiKey: (SavedProviderProfile) -> String,
         onAutomationPauseChanged: (Boolean) -> Unit = {},
-        onMediaPlaybackStarted: () -> Unit = {}
+        onMediaPlaybackStarted: () -> Unit = {},
+        isAssistantSpeaking: Boolean = false
     ): PhoneControlOutcome {
         val raw = userPrompt.trim()
         if (raw.isEmpty()) return PhoneControlOutcome(false, "")
@@ -131,7 +132,13 @@ class PhoneControlOrchestrator private constructor(
 
         // Ultra-fast (<300ms) deterministic Offline Local Command Router ONLY for SINGLE_STEP_LOCAL
         if (intentRoute == IntentRoute.SINGLE_STEP_LOCAL) {
-            OfflineCommandRouter.tryRoute(appContext, raw, executionMode, deduplicator = deduplicator)?.let { routed ->
+            OfflineCommandRouter.tryRoute(
+                context = appContext,
+                rawUtterance = raw,
+                executionMode = executionMode,
+                deduplicator = deduplicator,
+                isAssistantSpeaking = isAssistantSpeaking
+            )?.let { routed ->
                 if (routed.needsForegroundInBg) {
                     val launchIntent = android.content.Intent(appContext, com.vesper.assistant.MainActivity::class.java)
                     VesperControlOverlayService.postBgForegroundHandoffNotification(

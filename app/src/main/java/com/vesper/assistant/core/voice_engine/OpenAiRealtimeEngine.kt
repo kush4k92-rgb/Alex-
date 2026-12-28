@@ -47,6 +47,7 @@ class OpenAiRealtimeEngine(
     private var activeConfig: VoiceEngineConfig? = null
     private var callbacks: VoiceEngineCallbacks? = null
     private var reconnectJob: Job? = null
+    private var sessionTimeoutJob: Job? = null
 
     private val isStopped = AtomicBoolean(true)
     private val isSessionReady = AtomicBoolean(false)
@@ -54,7 +55,6 @@ class OpenAiRealtimeEngine(
     private val isMuted = AtomicBoolean(false)
     private val isAutomationPaused = AtomicBoolean(false)
     private val isPhoneCallPaused = AtomicBoolean(false)
-    private val isMediaEchoGuard = AtomicBoolean(false)
     @Volatile private var outputVolume: Float = 1.0f
     @Volatile private var speechSpeed: Float = 1.0f
     private val reconnectAttempts = AtomicInteger(0)
@@ -106,6 +106,7 @@ class OpenAiRealtimeEngine(
                     return
                 }
                 reconnectAttempts.set(0)
+                startSessionTimeout()
                 sendSessionUpdate(webSocket, config, isLegacyPreview)
             }
 
@@ -119,13 +120,16 @@ class OpenAiRealtimeEngine(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (isStopped.get()) return
+                sessionTimeoutJob?.cancel()
                 val fatal = code == 1002 || code == 1003 || code == 1007 || code == 1008
                 if (fatal || (!isSessionReady.get() && config.apiMode == ApiMode.CUSTOM)) {
                     stopInternal(emitIdle = false)
+                    val conciseReason = reason.trim().take(80)
+                    val detail = if (conciseReason.isNotEmpty()) "Realtime Error $code: $conciseReason" else "Realtime Error $code"
                     val msg = if (code == 1008) {
-                        "Your API key was rejected or lacks Realtime voice access. Update it in AI Provider."
+                        "$detail. Check API key or Realtime voice access in AI Provider."
                     } else {
-                        "This endpoint doesn't support live voice streaming. Check AI Provider settings."
+                        "$detail. Check AI Provider settings."
                     }
                     callbacks?.onStateChanged(VoiceCallState.Error(msg, isAuthError = true))
                 } else if (!isSessionReady.get() && reconnectAttempts.get() >= 1) {
@@ -205,6 +209,8 @@ class OpenAiRealtimeEngine(
 
         when (event.optString("type")) {
             "session.created", "session.updated" -> {
+                sessionTimeoutJob?.cancel()
+                sessionTimeoutJob = null
                 if (isSessionReady.compareAndSet(false, true)) {
                     startAudioPipelineIfNeeded()
                     callbacks?.onStateChanged(VoiceCallState.Listening)
@@ -351,7 +357,6 @@ class OpenAiRealtimeEngine(
         )
         pipeline.setMuted(isMuted.get())
         pipeline.setCallPaused(isPhoneCallPaused.get())
-        pipeline.setMediaEchoGuard(isMediaEchoGuard.get())
         pipeline.setOutputVolume(outputVolume)
         pipeline.setSpeechSpeed(speechSpeed)
         if (!pipeline.start()) {
@@ -384,9 +389,21 @@ class OpenAiRealtimeEngine(
         }
     }
 
-    override fun setMediaEchoGuardActive(active: Boolean) {
-        isMediaEchoGuard.set(active)
-        audioPipeline?.setMediaEchoGuard(active)
+    private fun startSessionTimeout() {
+        sessionTimeoutJob?.cancel()
+        sessionTimeoutJob = scope.launch {
+            delay(SESSION_TIMEOUT_MS)
+            if (!isStopped.get() && !isSessionReady.get()) {
+                stopInternal(emitIdle = false)
+                callbacks?.onStateChanged(
+                    VoiceCallState.Error("Realtime setup timed out (8s). Check your key or network in AI Provider.")
+                )
+            }
+        }
+    }
+
+    override fun setMediaEchoGuardActive(@Suppress("UNUSED_PARAMETER") active: Boolean) {
+        // No-op: live voice mic stays continuous during external media playback.
     }
 
     override fun speakText(text: String) {
@@ -459,6 +476,8 @@ class OpenAiRealtimeEngine(
         if (isStopped.getAndSet(true)) return
         reconnectJob?.cancel()
         reconnectJob = null
+        sessionTimeoutJob?.cancel()
+        sessionTimeoutJob = null
         isSessionReady.set(false)
         isAssistantSpeaking.set(false)
         isAutomationPaused.set(false)
@@ -481,6 +500,7 @@ class OpenAiRealtimeEngine(
         private const val TAG = "OpenAiRealtimeEngine"
         private const val MAX_RECONNECT_ATTEMPTS = 3
         private const val MAX_PAUSED_RECONNECT_ATTEMPTS = 8
+        private const val SESSION_TIMEOUT_MS = 8_000L
 
         fun buildFunctionCallOutputJson(callId: String, output: String): JSONObject =
             JSONObject().apply {

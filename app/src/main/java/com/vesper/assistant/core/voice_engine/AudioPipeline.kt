@@ -55,7 +55,6 @@ class AudioPipeline(
 
     private val isMuted = AtomicBoolean(false)
     private val isCallPaused = AtomicBoolean(false)
-    private val mediaEchoGuard = AtomicBoolean(false)
     private val isReleased = AtomicBoolean(false)
     private val playbackGeneration = AtomicInteger(0)
     private val trackLock = Any()
@@ -279,16 +278,11 @@ class AudioPipeline(
                     break
                 }
                 if (read > 0) {
-                    if (isMuted.get() || isCallPaused.get()) {
+                    if (!shouldStreamMicChunk(isMuted.get(), isCallPaused.get())) {
                         onMicChunk(ByteArray(0), 0f)
                     } else {
                         val rms = computeNormalizedRms(buffer, read)
-                        val externalMediaActive = mediaEchoGuard.get() || audioManager?.isMusicActive == true
-                        if (shouldGateForExternalMedia(externalMediaActive, rms)) {
-                            onMicChunk(ByteArray(0), 0f)
-                        } else {
-                            onMicChunk(buffer.copyOf(read), rms)
-                        }
+                        onMicChunk(buffer.copyOf(read), rms)
                     }
                 }
             }
@@ -366,8 +360,13 @@ class AudioPipeline(
         }
     }
 
-    fun setMediaEchoGuard(enabled: Boolean) {
-        mediaEchoGuard.set(enabled)
+    /**
+     * Retained for interface compatibility. Live microphone streaming is never gated
+     * by external media playback — hardware AEC handles echo cancellation while
+     * OfflineCommandRouter independently pauses local auto-triggers during media playback.
+     */
+    fun setMediaEchoGuard(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
+        // Intentionally no-op to prevent stuck "Listening..." during background audio.
     }
 
     fun setOutputVolume(volume: Float) {
@@ -451,10 +450,21 @@ class AudioPipeline(
 
     companion object {
         private const val TAG = "AudioPipeline"
-        const val MEDIA_ECHO_FLOOR_RMS = 0.09f
 
-        fun shouldGateForExternalMedia(externalMediaActive: Boolean, rms: Float): Boolean =
-            externalMediaActive && rms < MEDIA_ECHO_FLOOR_RMS
+        /**
+         * Live voice mic streams continuously whenever the session is active,
+         * unless manually muted or paused for an incoming/active cellular call.
+         */
+        fun shouldStreamMicChunk(isMuted: Boolean, isCallPaused: Boolean): Boolean =
+            !isMuted && !isCallPaused
+
+        /**
+         * External media playback must never drop raw live voice mic frames.
+         */
+        fun shouldGateForExternalMedia(
+            @Suppress("UNUSED_PARAMETER") externalMediaActive: Boolean,
+            @Suppress("UNUSED_PARAMETER") rms: Float
+        ): Boolean = false
 
         fun computeNormalizedRms(pcm16: ByteArray, length: Int): Float {
             val sampleCount = length / 2

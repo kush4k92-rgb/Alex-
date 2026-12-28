@@ -57,6 +57,7 @@ class VesperControlOverlayService : Service() {
     private var windowManager: WindowManager? = null
     private var pillView: View? = null
     private var pillTextView: TextView? = null
+    private var pillMuteBtn: TextView? = null
     private var modalOverlayView: View? = null
     private var quickTriggerView: View? = null
 
@@ -179,6 +180,7 @@ class VesperControlOverlayService : Service() {
             val existing = pillTextView
             if (pillView != null && existing != null) {
                 existing.text = "VESPER • $statusText"
+                applyMuteButtonStyle(pillMuteBtn, _isMicMuted.value)
                 _isOverlayActive.value = true
                 return@post
             }
@@ -216,6 +218,19 @@ class VesperControlOverlayService : Service() {
                 }
             }
 
+            val muteBtn = TextView(this).apply {
+                textSize = 11f
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) }
+                applyMuteButtonStyle(this, _isMicMuted.value)
+                setOnClickListener { muteToggleListener?.invoke() }
+            }
+
             val stopBtn = TextView(this).apply {
                 text = getString(R.string.overlay_stop_button)
                 setTextColor(Color.WHITE)
@@ -232,6 +247,9 @@ class VesperControlOverlayService : Service() {
 
             container.addView(dot)
             container.addView(label)
+            if (muteToggleListener != null) {
+                container.addView(muteBtn)
+            }
             container.addView(stopBtn)
 
             val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -259,10 +277,12 @@ class VesperControlOverlayService : Service() {
                 wm.addView(container, params)
                 pillView = container
                 pillTextView = label
+                pillMuteBtn = muteBtn
                 _isOverlayActive.value = true
             } catch (_: Exception) {
                 pillView = null
                 pillTextView = null
+                pillMuteBtn = null
                 _isOverlayActive.value = false
             }
         }
@@ -383,8 +403,21 @@ class VesperControlOverlayService : Service() {
             }
             pillView = null
             pillTextView = null
+            pillMuteBtn = null
             _activeStatusText.value = null
             _isOverlayActive.value = false
+        }
+    }
+
+    private fun applyMuteButtonStyle(btn: TextView?, muted: Boolean) {
+        btn ?: return
+        btn.text = if (muted) "Muted" else "Mute"
+        btn.setTextColor(if (muted) Color.WHITE else Color.parseColor("#32DFF5"))
+        btn.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(16).toFloat()
+            setColor(if (muted) Color.parseColor("#33EF4444") else Color.parseColor("#18253A"))
+            setStroke(dp(1), if (muted) Color.parseColor("#EF4444") else Color.parseColor("#6632DFF5"))
         }
     }
 
@@ -530,6 +563,11 @@ class VesperControlOverlayService : Service() {
         @Volatile
         private var stopListener: (() -> Unit)? = null
 
+        @Volatile
+        private var muteToggleListener: (() -> Unit)? = null
+
+        private val _isMicMuted = MutableStateFlow(false)
+
         private var pendingConfirmDeferred: CompletableDeferred<Boolean>? = null
         private var pendingHandoverDeferred: CompletableDeferred<Boolean>? = null
 
@@ -547,6 +585,19 @@ class VesperControlOverlayService : Service() {
 
         fun setOnStopRequested(listener: (() -> Unit)?) {
             stopListener = listener
+        }
+
+        fun setOnMuteToggleRequested(listener: (() -> Unit)?) {
+            muteToggleListener = listener
+        }
+
+        fun updateMicMutedState(muted: Boolean) {
+            _isMicMuted.value = muted
+            instance?.let { svc ->
+                svc.mainHandler.post {
+                    svc.applyMuteButtonStyle(svc.pillMuteBtn, muted)
+                }
+            }
         }
 
         fun showStatus(context: Context, stepText: String) {

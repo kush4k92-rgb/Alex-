@@ -120,6 +120,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     val isMuted: StateFlow<Boolean> = voiceController.isMuted
     val bargeInPulse: StateFlow<Long> = voiceController.bargeInPulse
     val voiceFailoverNotice: StateFlow<String?> = voiceController.failoverNotice
+    val voiceToolsWarning: StateFlow<String?> = voiceController.toolsUnavailableWarning
     val previewState: StateFlow<PreviewState> = voiceController.previewPlayer.state
 
     private val _currentScreen = MutableStateFlow<VesperScreen>(
@@ -243,8 +244,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                     router = providerRouter,
                     candidates = candidates,
                     resolveApiKey = ::resolveProviderApiKey,
-                    onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) },
-                    onMediaPlaybackStarted = { voiceController.setMediaEchoGuardActive(true) }
+                    onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) }
                 )
                 _showPermissionsShortcut.value = result.needsPermissionsShortcut
                 if (!result.success || result.needsPermissionsShortcut) {
@@ -281,7 +281,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                     candidates = candidates,
                     resolveApiKey = ::resolveProviderApiKey,
                     onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) },
-                    onMediaPlaybackStarted = { voiceController.setMediaEchoGuardActive(true) }
+                    isAssistantSpeaking = voiceController.isAssistantSpeakingNow()
                 )
                 if (outcome.handled) {
                     _showPermissionsShortcut.value = outcome.needsPermissionsShortcut
@@ -935,7 +935,7 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                     candidates = activeCandidates,
                     resolveApiKey = ::resolveProviderApiKey,
                     onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) },
-                    onMediaPlaybackStarted = { voiceController.setMediaEchoGuardActive(true) }
+                    isAssistantSpeaking = voiceController.isAssistantSpeakingNow()
                 )
                 if (controlOutcome.handled) {
                     _showPermissionsShortcut.value = controlOutcome.needsPermissionsShortcut

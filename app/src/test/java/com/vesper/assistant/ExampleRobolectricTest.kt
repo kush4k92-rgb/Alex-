@@ -471,5 +471,35 @@ class ExampleRobolectricTest {
         assertTrue(openAiTurn.contains("[SYSTEM_TASK_RESULT]"))
         assertTrue(openAiTurn.contains("conversation.item.create"))
     }
+
+    @Test
+    fun `gemini live model detector and tool schema audit are strictly compliant`() {
+        val sampleModelsJson = """{
+            "models": [
+                {"name": "models/gemini-2.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.0-flash-live-001", "supportedGenerationMethods": ["bidiGenerateContent"]},
+                {"name": "models/gemini-2.5-flash-native-audio-preview-12-2025", "supportedGenerationMethods": ["bidiGenerateContent"]}
+            ]
+        }"""
+        val verified = com.vesper.assistant.core.config.ModelDetector.parseGeminiBidiLiveModels(sampleModelsJson, "v1beta")
+        assertEquals(2, verified.size)
+        assertEquals("gemini-2.5-flash-native-audio-preview-12-2025", verified.first().modelId)
+        assertFalse(verified.any { it.modelId == "gemini-2.5-flash-lite" })
+
+        val geminiTools = VesperToolRegistry.toGeminiToolsArray()
+        val forbidden = VesperToolRegistry.findForbiddenGeminiSchemaKeys(geminiTools)
+        assertTrue("Expected zero forbidden Gemini schema keys, found: $forbidden", forbidden.isEmpty())
+
+        val decls = geminiTools.getJSONObject(0).getJSONArray("functionDeclarations")
+        var checkedStopAutomation = false
+        for (i in 0 until decls.length()) {
+            val fn = decls.getJSONObject(i)
+            if (fn.optString("name") == "stop_automation") {
+                checkedStopAutomation = true
+                assertFalse("Zero-arg stop_automation should omit empty parameters object", fn.has("parameters"))
+            }
+        }
+        assertTrue(checkedStopAutomation)
+    }
 }
 

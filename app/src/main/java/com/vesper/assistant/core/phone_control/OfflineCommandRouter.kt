@@ -34,13 +34,24 @@ object OfflineCommandRouter {
 
     fun getPreviousApp(): String? = previousAppPackage
 
+    fun shouldPauseForExternalMedia(
+        externalMediaPlaying: Boolean,
+        isAssistantSpeaking: Boolean
+    ): Boolean = externalMediaPlaying && !isAssistantSpeaking
+
     fun tryRoute(
         context: Context,
         rawUtterance: String,
         executionMode: ExecutionMode = ExecutionMode.FAST,
         allowExecution: Boolean = true,
-        deduplicator: CommandDeduplicator? = null
+        deduplicator: CommandDeduplicator? = null,
+        isAssistantSpeaking: Boolean = false
     ): OfflineRouteResult? {
+        val externalMediaPlaying = com.vesper.assistant.core.voice_engine.VesperVoiceForegroundService
+            .isExternalMediaPlaying(context)
+        if (allowExecution && shouldPauseForExternalMedia(externalMediaPlaying, isAssistantSpeaking)) {
+            return null
+        }
         if (IntentGuard.route(rawUtterance) != IntentRoute.SINGLE_STEP_LOCAL) return null
         val lower = SpeechNormalizer.normalizeForIntent(rawUtterance)
         if (lower.isEmpty()) return null

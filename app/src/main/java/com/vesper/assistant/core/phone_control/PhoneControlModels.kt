@@ -266,33 +266,63 @@ object VesperToolRegistry {
     fun toGeminiToolsArray(): JSONArray {
         val declarations = JSONArray()
         tools.forEach { spec ->
-            val properties = JSONObject()
-            val required = JSONArray()
-            spec.params.forEach { p ->
-                val schema = JSONObject()
-                    .put("type", p.type.uppercase())
-                    .put("description", p.description)
-                if (p.enumValues.isNotEmpty()) {
-                    val arr = JSONArray()
-                    p.enumValues.forEach { arr.put(it) }
-                    schema.put("enum", arr)
+            val decl = JSONObject()
+                .put("name", spec.name)
+                .put("description", spec.description)
+            if (spec.params.isNotEmpty()) {
+                val properties = JSONObject()
+                val required = JSONArray()
+                spec.params.forEach { p ->
+                    val schema = JSONObject()
+                        .put("type", p.type.uppercase())
+                        .put("description", p.description)
+                    if (p.enumValues.isNotEmpty()) {
+                        val arr = JSONArray()
+                        p.enumValues.forEach { arr.put(it) }
+                        schema.put("enum", arr)
+                    }
+                    properties.put(p.name, schema)
+                    if (p.required) required.put(p.name)
                 }
-                properties.put(p.name, schema)
-                if (p.required) required.put(p.name)
+                val parameters = JSONObject()
+                    .put("type", "OBJECT")
+                    .put("properties", properties)
+                if (required.length() > 0) parameters.put("required", required)
+                decl.put("parameters", parameters)
             }
-            val parameters = JSONObject()
-                .put("type", "OBJECT")
-                .put("properties", properties)
-            if (required.length() > 0) parameters.put("required", required)
-
-            declarations.put(
-                JSONObject()
-                    .put("name", spec.name)
-                    .put("description", spec.description)
-                    .put("parameters", parameters)
-            )
+            declarations.put(decl)
         }
         return JSONArray().put(JSONObject().put("functionDeclarations", declarations))
+    }
+
+    private val FORBIDDEN_GEMINI_SCHEMA_KEYS = setOf(
+        "default", "additionalProperties", "\$schema", "nullable", "anyOf", "oneOf", "allOf"
+    )
+
+    /**
+     * Audits a Gemini functionDeclarations JSONArray recursively and returns any forbidden keys found.
+     */
+    fun findForbiddenGeminiSchemaKeys(toolsArray: JSONArray): List<String> {
+        val found = mutableListOf<String>()
+        fun walk(node: Any?) {
+            when (node) {
+                is JSONObject -> {
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (k in FORBIDDEN_GEMINI_SCHEMA_KEYS) found.add(k)
+                        walk(node.opt(k))
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        walk(node.opt(i))
+                    }
+                }
+            }
+        }
+        walk(toolsArray)
+        return found.distinct()
     }
 
     /** OpenAI Chat Completions `tools: [{ type: "function", function: {...} }]` */

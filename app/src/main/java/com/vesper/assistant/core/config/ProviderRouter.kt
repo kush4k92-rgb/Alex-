@@ -121,8 +121,8 @@ class ProviderRouter(
         val enabled = providers.filter { it.isEnabled && isVoiceUsable(it) }
         val comparator = compareBy<SavedProviderProfile>(
             { if (isInCooldown(it.id)) 1 else 0 },
-            { if (it.isPinned) 0 else 1 },
             { if (it.isLiveVoiceCapable) 0 else 1 },
+            { if (it.isPinned) 0 else 1 },
             { it.priorityRank ?: Int.MAX_VALUE },
             { it.createdAtMs }
         )

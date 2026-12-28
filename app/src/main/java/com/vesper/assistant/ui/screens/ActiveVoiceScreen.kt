@@ -82,6 +82,7 @@ fun ActiveVoiceScreen(
     onVolumeChange: (Float) -> Unit,
     onSpeedChange: (Float) -> Unit,
     failoverNotice: String? = null,
+    toolsWarning: String? = null,
     executionMode: ExecutionMode = ExecutionMode.FAST,
     onToggleExecutionMode: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -232,6 +233,27 @@ fun ActiveVoiceScreen(
                                 text = notice,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = NeonCyan,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = !toolsWarning.isNullOrBlank() && callState !is VoiceCallState.Error) {
+                    toolsWarning?.let { warning ->
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = SlateSurface,
+                            border = BorderStroke(1.dp, SlateBorder),
+                            modifier = Modifier
+                                .padding(top = 8.dp)
+                                .testTag("voice_tools_warning_badge")
+                        ) {
+                            Text(
+                                text = warning,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CoolGrey,
+                                textAlign = TextAlign.Center,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                             )
                         }

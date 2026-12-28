@@ -155,6 +155,7 @@ private fun VesperApp(
     val cooldownSeconds by viewModel.cooldownSecondsByProvider.collectAsStateWithLifecycle()
     val chatFailoverNotice by viewModel.chatFailoverNotice.collectAsStateWithLifecycle()
     val voiceFailoverNotice by viewModel.voiceFailoverNotice.collectAsStateWithLifecycle()
+    val voiceToolsWarning by viewModel.voiceToolsWarning.collectAsStateWithLifecycle()
     val permissionsSummary by viewModel.permissionsSummary.collectAsStateWithLifecycle()
     val showPermissionsShortcut by viewModel.showPermissionsShortcut.collectAsStateWithLifecycle()
     val pendingConfirmation by viewModel.pendingConfirmation.collectAsStateWithLifecycle()
@@ -313,6 +314,7 @@ private fun VesperApp(
                     onVolumeChange = viewModel::setOutputVolume,
                     onSpeedChange = viewModel::setSpeechSpeed,
                     failoverNotice = voiceFailoverNotice,
+                    toolsWarning = voiceToolsWarning,
                     executionMode = config.executionMode,
                     onToggleExecutionMode = viewModel::toggleExecutionMode
                 )

@@ -858,9 +858,18 @@ class VesperCoreTest {
         assertTrue(prompt.contains("TRUTHFULNESS CONTRACT"))
         assertTrue(prompt.contains("\"verified\": true"))
 
-        assertTrue(com.vesper.assistant.core.voice_engine.AudioPipeline.shouldGateForExternalMedia(true, 0.04f))
+        // Live mic must NEVER drop PCM frames due to external media playback.
+        assertFalse(com.vesper.assistant.core.voice_engine.AudioPipeline.shouldGateForExternalMedia(true, 0.04f))
         assertFalse(com.vesper.assistant.core.voice_engine.AudioPipeline.shouldGateForExternalMedia(true, 0.25f))
         assertFalse(com.vesper.assistant.core.voice_engine.AudioPipeline.shouldGateForExternalMedia(false, 0.04f))
+        assertTrue(com.vesper.assistant.core.voice_engine.AudioPipeline.shouldStreamMicChunk(isMuted = false, isCallPaused = false))
+        assertFalse(com.vesper.assistant.core.voice_engine.AudioPipeline.shouldStreamMicChunk(isMuted = true, isCallPaused = false))
+        assertFalse(com.vesper.assistant.core.voice_engine.AudioPipeline.shouldStreamMicChunk(isMuted = false, isCallPaused = true))
+
+        // Only OfflineCommandRouter pauses local auto-triggers during external media when VESPER is not speaking.
+        assertTrue(com.vesper.assistant.core.phone_control.OfflineCommandRouter.shouldPauseForExternalMedia(externalMediaPlaying = true, isAssistantSpeaking = false))
+        assertFalse(com.vesper.assistant.core.phone_control.OfflineCommandRouter.shouldPauseForExternalMedia(externalMediaPlaying = true, isAssistantSpeaking = true))
+        assertFalse(com.vesper.assistant.core.phone_control.OfflineCommandRouter.shouldPauseForExternalMedia(externalMediaPlaying = false, isAssistantSpeaking = false))
 
         assertTrue(
             com.vesper.assistant.core.voice_engine.VesperVoiceForegroundService.isExternalMediaUsage(
@@ -872,6 +881,21 @@ class VesperCoreTest {
                 android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION
             )
         )
+
+        val v1AlphaUrl = com.vesper.assistant.core.voice_engine.GeminiLiveEngine.buildGeminiLiveWsUrl(
+            apiKey = "test-key",
+            customBaseUrl = "",
+            apiMode = ApiMode.DIRECT,
+            apiVersion = "v1alpha"
+        )
+        assertTrue(v1AlphaUrl.contains("v1alpha.GenerativeService.BidiGenerateContent"))
+        val v1BetaUrl = com.vesper.assistant.core.voice_engine.GeminiLiveEngine.buildGeminiLiveWsUrl(
+            apiKey = "test-key",
+            customBaseUrl = "",
+            apiMode = ApiMode.DIRECT,
+            apiVersion = "v1beta"
+        )
+        assertTrue(v1BetaUrl.contains("v1beta.GenerativeService.BidiGenerateContent"))
     }
 }
 
