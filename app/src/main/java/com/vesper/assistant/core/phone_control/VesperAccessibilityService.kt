@@ -27,7 +27,6 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
-import kotlin.math.roundToInt
 
 data class IndexedUiNode(
     val index: Int,
@@ -310,7 +309,14 @@ class VesperAccessibilityService : AccessibilityService() {
                 val checkable = node.isCheckable
 
                 // Drop redundant empty wrapper layouts (containers with no label/action)
-                val isMeaningful = clickable || editable || scrollable || checkable || text.isNotEmpty() || desc.isNotEmpty()
+                val isMeaningful = WindowNodeExtractor.isMeaningfulNode(
+                    clickable = clickable,
+                    editable = editable,
+                    scrollable = scrollable,
+                    checkable = checkable,
+                    text = text,
+                    desc = desc
+                )
                 if (onScreen && isMeaningful) {
                     val idx = nodes.size
                     val role = className.substringAfterLast(".").ifBlank { "View" }
@@ -346,19 +352,18 @@ class VesperAccessibilityService : AccessibilityService() {
                         if (checkable) add(if (node.isChecked) "check:on" else "check:off")
                     }.joinToString("/")
 
-                    val label = when {
-                        text.isNotEmpty() && desc.isNotEmpty() && text != desc -> "$text ($desc)"
-                        text.isNotEmpty() -> text
-                        desc.isNotEmpty() -> desc
-                        else -> ""
-                    }
-                    compactBuilder
-                        .append('[').append(idx).append("] ")
-                        .append(role)
-                        .append(" | ").append(label.ifEmpty { "-" })
-                        .append(" | ").append(shortId.ifEmpty { "-" })
-                        .append(" | ").append(flags.ifEmpty { "-" })
-                        .append(" | (").append(normX).append(',').append(normY).append(")\n")
+                    compactBuilder.append(
+                        WindowNodeExtractor.formatCompactNodeLine(
+                            index = idx,
+                            role = role,
+                            text = text,
+                            desc = desc,
+                            shortId = shortId,
+                            flags = flags,
+                            normX = normX,
+                            normY = normY
+                        )
+                    ).append('\n')
 
                     val obj = JSONObject()
                         .put("idx", idx)
@@ -961,12 +966,8 @@ class VesperAccessibilityService : AccessibilityService() {
         fun isServiceActive(): Boolean = instance != null && _isConnected.value
 
         /** Pure helper: rejects VESPER's own package and blank/empty overlay windows. */
-        fun shouldAcceptWindowPackage(candidatePackage: String, ownPackage: String): Boolean {
-            val trimmed = candidatePackage.trim()
-            if (trimmed.isEmpty()) return false
-            if (trimmed == ownPackage) return false
-            return true
-        }
+        fun shouldAcceptWindowPackage(candidatePackage: String, ownPackage: String): Boolean =
+            WindowNodeExtractor.shouldAcceptWindowPackage(candidatePackage, ownPackage)
 
         /** Pure helper: enforces 1150ms minimum screenshot cooldown. */
         fun shouldThrottleScreenshot(nowMs: Long, lastCaptureMs: Long, cooldownMs: Long = SCREENSHOT_COOLDOWN_MS): Boolean {
@@ -975,21 +976,11 @@ class VesperAccessibilityService : AccessibilityService() {
         }
 
         /** Pure helper: maps normalized 0..1000 coordinates to exact physical pixels. */
-        fun normToPx(normX: Int, normY: Int, screenWidth: Int, screenHeight: Int): Pair<Int, Int> {
-            val w = screenWidth.coerceAtLeast(1)
-            val h = screenHeight.coerceAtLeast(1)
-            val px = ((normX.coerceIn(0, 1000) / 1000f) * w).roundToInt().coerceIn(0, w - 1)
-            val py = ((normY.coerceIn(0, 1000) / 1000f) * h).roundToInt().coerceIn(0, h - 1)
-            return px to py
-        }
+        fun normToPx(normX: Int, normY: Int, screenWidth: Int, screenHeight: Int): Pair<Int, Int> =
+            WindowNodeExtractor.normToPx(normX, normY, screenWidth, screenHeight)
 
         /** Pure helper: maps physical pixels to normalized 0..1000 coordinates. */
-        fun pxToNorm(px: Int, py: Int, screenWidth: Int, screenHeight: Int): Pair<Int, Int> {
-            val w = screenWidth.coerceAtLeast(1)
-            val h = screenHeight.coerceAtLeast(1)
-            val nx = ((px.toFloat() / w) * 1000f).roundToInt().coerceIn(0, 1000)
-            val ny = ((py.toFloat() / h) * 1000f).roundToInt().coerceIn(0, 1000)
-            return nx to ny
-        }
+        fun pxToNorm(px: Int, py: Int, screenWidth: Int, screenHeight: Int): Pair<Int, Int> =
+            WindowNodeExtractor.pxToNorm(px, py, screenWidth, screenHeight)
     }
 }

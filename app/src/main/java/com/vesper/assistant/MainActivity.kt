@@ -37,6 +37,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vesper.assistant.core.config.CrashLogStore
 import com.vesper.assistant.core.triggers.VesperAssistActivity
 import com.vesper.assistant.ui.VesperScreen
 import com.vesper.assistant.ui.VesperViewModel
@@ -71,6 +72,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLogStore.install(this)
         val navyArgb = NavyBackground.toArgb()
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(navyArgb),

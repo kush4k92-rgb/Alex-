@@ -115,6 +115,7 @@
     <string name="permissions_open_shortcut">Open Permissions</string>
     <string name="accessibility_service_label">VESPER Phone Control</string>
     <string name="accessibility_service_description">Allows VESPER to read screen content, tap, swipe, scroll, and type inside apps when you ask it to automate a task.</string>
+    <string name="accessibility_service_summary">Voice-guided screen reading and gesture automation</string>
     <string name="notification_service_label">VESPER Notification Access</string>
     <string name="overlay_stop_button">STOP</string>
     <string name="overlay_confirm_title">Confirm Action</string>

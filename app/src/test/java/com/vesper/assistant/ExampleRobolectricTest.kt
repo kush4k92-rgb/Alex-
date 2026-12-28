@@ -501,5 +501,38 @@ class ExampleRobolectricTest {
         }
         assertTrue(checkedStopAutomation)
     }
-}
 
+    @Test
+    fun `crashLogStore persists entries in newest-first order and enforces ring buffer cap`() {
+        val tempFile = java.io.File.createTempFile("vesper_crash_test", ".json")
+        try {
+            tempFile.delete()
+            for (i in 1..25) {
+                val cleanMsg = com.vesper.assistant.core.config.CrashLogStore.sanitizeSensitiveText(
+                    "Crash #$i with key=secret_$i"
+                )
+                com.vesper.assistant.core.config.CrashLogStore.appendEntry(
+                    file = tempFile,
+                    entry = com.vesper.assistant.core.config.CrashLogEntry(
+                        timestampMs = 1_000L + i,
+                        threadName = "main",
+                        exceptionType = "IllegalStateException",
+                        message = cleanMsg,
+                        stackTop = "at Test.kt:$i",
+                        appVersion = "2.1.0 (1)",
+                        androidSdk = 36
+                    ),
+                    maxEntries = 20
+                )
+            }
+            val loaded = com.vesper.assistant.core.config.CrashLogStore.readAllFromFile(tempFile)
+            assertEquals(20, loaded.size)
+            assertEquals(1_025L, loaded.first().timestampMs)
+            assertEquals(1_006L, loaded.last().timestampMs)
+            assertFalse(loaded.first().message.contains("secret_25"))
+            assertTrue(loaded.first().message.contains("[REDACTED]"))
+        } finally {
+            tempFile.delete()
+        }
+    }
+}

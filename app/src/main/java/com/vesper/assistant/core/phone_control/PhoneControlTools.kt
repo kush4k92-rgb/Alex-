@@ -18,7 +18,6 @@ import android.os.Build
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.Settings
-import android.telephony.SmsManager
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
@@ -350,7 +349,12 @@ object PhoneControlTools {
             ContactLookupResult.NotFound, ContactLookupResult.PermissionMissing -> nameOrNumber.trim() to null
         }
 
-    suspend fun makeCall(context: Context, targetNumber: String, speakerOn: Boolean = false): ToolExecutionResult {
+    suspend fun makeCall(
+        context: Context,
+        targetNumber: String,
+        speakerOn: Boolean = false,
+        simSlot: Int? = null
+    ): ToolExecutionResult {
         if (!PermissionManager.arePermissionsGranted(context, listOf(Manifest.permission.CALL_PHONE))) {
             return ToolExecutionResult(
                 success = false,
@@ -360,6 +364,11 @@ object PhoneControlTools {
         }
         val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(targetNumber)}"))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val matchedSim = DualSimHelper.attachCallSimAccountIfRequested(
+            context = context,
+            intent = intent,
+            preferredSlot = simSlot
+        )
         val launched = launchIntentSafely(context, intent)
         if (!launched) {
             return ToolExecutionResult(false, "Unable to place call to $targetNumber.")
@@ -368,9 +377,10 @@ object PhoneControlTools {
             delay(1200L)
             enableSpeakerphone(context, true)
         }
+        val simSuffix = matchedSim?.let { " via SIM ${it.slotNumber}" }.orEmpty()
         return ToolExecutionResult(
             true,
-            if (speakerOn) "Calling $targetNumber on speakerphone." else "Calling $targetNumber."
+            if (speakerOn) "Calling $targetNumber$simSuffix on speakerphone." else "Calling $targetNumber$simSuffix."
         )
     }
 
@@ -394,7 +404,12 @@ object PhoneControlTools {
         }
     }
 
-    fun sendSms(context: Context, targetNumber: String, message: String): ToolExecutionResult {
+    fun sendSms(
+        context: Context,
+        targetNumber: String,
+        message: String,
+        simSlot: Int? = null
+    ): ToolExecutionResult {
         if (!PermissionManager.arePermissionsGranted(context, listOf(Manifest.permission.SEND_SMS))) {
             return ToolExecutionResult(
                 success = false,
@@ -403,19 +418,18 @@ object PhoneControlTools {
             )
         }
         return try {
-            val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                context.getSystemService(SmsManager::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                SmsManager.getDefault()
-            }
+            val (smsManager, matchedSim) = DualSimHelper.resolveSmsManager(
+                context = context,
+                preferredSlot = simSlot
+            )
             val parts = smsManager.divideMessage(message)
             if (parts.size > 1) {
                 smsManager.sendMultipartTextMessage(targetNumber, null, parts, null, null)
             } else {
                 smsManager.sendTextMessage(targetNumber, null, message, null, null)
             }
-            ToolExecutionResult(true, "SMS sent to $targetNumber.")
+            val simSuffix = matchedSim?.let { " via SIM ${it.slotNumber}" }.orEmpty()
+            ToolExecutionResult(true, "SMS sent to $targetNumber$simSuffix.")
         } catch (e: Exception) {
             ToolExecutionResult(false, "Failed to send SMS: ${e.message ?: "unknown error"}")
         }

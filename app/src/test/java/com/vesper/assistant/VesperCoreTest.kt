@@ -897,6 +897,59 @@ class VesperCoreTest {
         )
         assertTrue(v1BetaUrl.contains("v1beta.GenerativeService.BidiGenerateContent"))
     }
+
+    @Test
+    fun commercialHardeningHelpersWork() {
+        // BrandConfig
+        assertEquals("com.vesper.assistant", com.vesper.assistant.core.config.BrandConfig.PACKAGE_NAME)
+        assertTrue(com.vesper.assistant.core.config.BrandConfig.isHttpsEndpointConfigured("https://api.vesper.app/verify"))
+        assertFalse(com.vesper.assistant.core.config.BrandConfig.isHttpsEndpointConfigured("http://insecure.example.com"))
+        assertFalse(com.vesper.assistant.core.config.BrandConfig.isHttpsEndpointConfigured(""))
+
+        // CrashLogStore secret redaction
+        val raw = "Failed calling https://api.example.com?api_key=abc123SECRET&token=xyz999 with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef and sk-1234567890abcdef AIzaSyD1234567890abcdefg gsk_1234567890abcdef"
+        val sanitized = com.vesper.assistant.core.config.CrashLogStore.sanitizeSensitiveText(raw)
+        assertFalse(sanitized.contains("abc123SECRET"))
+        assertFalse(sanitized.contains("xyz999"))
+        assertFalse(sanitized.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertFalse(sanitized.contains("sk-1234567890abcdef"))
+        assertFalse(sanitized.contains("AIzaSyD1234567890abcdefg"))
+        assertFalse(sanitized.contains("gsk_1234567890abcdef"))
+        assertTrue(sanitized.contains("[REDACTED]"))
+        assertTrue(sanitized.contains("[REDACTED_KEY]"))
+
+        // DualSimHelper
+        val sims = listOf(
+            com.vesper.assistant.core.phone_control.SimSlotInfo(subscriptionId = 10, slotIndex = 0, displayName = "Personal", carrierName = "Jio"),
+            com.vesper.assistant.core.phone_control.SimSlotInfo(subscriptionId = 20, slotIndex = 1, displayName = "Work", carrierName = "Airtel")
+        )
+        assertEquals(1, com.vesper.assistant.core.phone_control.DualSimHelper.parsePreferredSimSlot("Call Mom using sim 1"))
+        assertEquals(2, com.vesper.assistant.core.phone_control.DualSimHelper.parsePreferredSimSlot("Text Rahul from sim2"))
+        assertNull(com.vesper.assistant.core.phone_control.DualSimHelper.parsePreferredSimSlot("Call Mom now"))
+        assertEquals(20, com.vesper.assistant.core.phone_control.DualSimHelper.resolveSim(sims, preferredSlot = 2)?.subscriptionId)
+        assertEquals(10, com.vesper.assistant.core.phone_control.DualSimHelper.resolveSim(sims, carrierHint = "jio")?.subscriptionId)
+        assertNull(com.vesper.assistant.core.phone_control.DualSimHelper.resolveSim(sims, preferredSlot = 3))
+
+        // WindowNodeExtractor
+        assertFalse(com.vesper.assistant.core.phone_control.WindowNodeExtractor.shouldAcceptWindowPackage("com.vesper.assistant", "com.vesper.assistant"))
+        assertFalse(com.vesper.assistant.core.phone_control.WindowNodeExtractor.shouldAcceptWindowPackage("  ", "com.vesper.assistant"))
+        assertTrue(com.vesper.assistant.core.phone_control.WindowNodeExtractor.shouldAcceptWindowPackage("com.google.android.youtube", "com.vesper.assistant"))
+        assertEquals(540 to 600, com.vesper.assistant.core.phone_control.WindowNodeExtractor.normToPx(500, 250, 1080, 2400))
+        assertEquals(500 to 250, com.vesper.assistant.core.phone_control.WindowNodeExtractor.pxToNorm(540, 600, 1080, 2400))
+        assertFalse(com.vesper.assistant.core.phone_control.WindowNodeExtractor.isMeaningfulNode(false, false, false, false, "", ""))
+        assertTrue(com.vesper.assistant.core.phone_control.WindowNodeExtractor.isMeaningfulNode(true, false, false, false, "", ""))
+        assertEquals(
+            "[2] Button | Search (Search videos) | search_btn | click | (820,90)",
+            com.vesper.assistant.core.phone_control.WindowNodeExtractor.formatCompactNodeLine(
+                index = 2,
+                role = "Button",
+                text = "Search",
+                desc = "Search videos",
+                shortId = "search_btn",
+                flags = "click",
+                normX = 820,
+                normY = 90
+            )
+        )
+    }
 }
-
-
