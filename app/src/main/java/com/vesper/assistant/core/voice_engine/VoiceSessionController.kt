@@ -88,6 +88,9 @@ class VoiceSessionController(
         VesperVoiceForegroundService.setOnPhoneCallStateChanged { inCall ->
             setPhoneCallPaused(inCall)
         }
+        VesperVoiceForegroundService.setOnExternalMediaPlaybackChanged { playing ->
+            setMediaEchoGuardActive(playing)
+        }
     }
 
     fun setOnExternalEndCall(handler: (() -> Unit)?) {
@@ -236,17 +239,26 @@ class VoiceSessionController(
             }
         }
 
-        val fallbackOpenAiKey = config.savedProviders
-            .firstOrNull { it.isEnabled && it.apiMode == ApiMode.DIRECT && it.directProvider == VoiceProvider.OPENAI && it.hasApiKey }
+        val audioCandidates = providerRouter.buildVoiceAudioCandidates(config.savedProviders)
+        val fallbackOpenAiKey = audioCandidates
+            .firstOrNull { it.apiMode == ApiMode.DIRECT && it.directProvider == VoiceProvider.OPENAI && it.hasApiKey }
             ?.let { configRepository.getSavedProviderApiKey(it.id) }
             .orEmpty()
             .ifBlank { configRepository.getDirectApiKey(VoiceProvider.OPENAI) }
 
-        val fallbackGeminiKey = config.savedProviders
-            .firstOrNull { it.isEnabled && it.apiMode == ApiMode.DIRECT && it.directProvider == VoiceProvider.GOOGLE_GEMINI && it.hasApiKey }
+        val fallbackGeminiKey = audioCandidates
+            .firstOrNull { it.apiMode == ApiMode.DIRECT && it.directProvider == VoiceProvider.GOOGLE_GEMINI && it.hasApiKey }
             ?.let { configRepository.getSavedProviderApiKey(it.id) }
             .orEmpty()
             .ifBlank { configRepository.getDirectApiKey(VoiceProvider.GOOGLE_GEMINI) }
+
+        val hybridVoiceOverride = if (profile.voiceEndpointOverride.isBlank() && !profile.isLiveVoiceCapable) {
+            audioCandidates.firstOrNull {
+                it.apiMode == ApiMode.CUSTOM && (it.voiceEndpointOverride.isNotBlank() || it.baseUrl.contains("groq.com", ignoreCase = true))
+            }?.let { it.voiceEndpointOverride.ifBlank { it.baseUrl } }.orEmpty()
+        } else {
+            profile.voiceEndpointOverride
+        }
 
         val effectiveBaseUrl = if (profile.apiMode == ApiMode.DIRECT && !profile.directProvider.supportsLiveVoice) {
             if (profile.directProvider == VoiceProvider.ANTHROPIC) "https://api.anthropic.com"
@@ -284,7 +296,7 @@ class VoiceSessionController(
                 },
                 customHeaders = profile.customHeaders,
                 timeoutSeconds = profile.timeoutSeconds,
-                voiceEndpointOverride = profile.voiceEndpointOverride,
+                voiceEndpointOverride = hybridVoiceOverride,
                 fallbackOpenAiKey = fallbackOpenAiKey,
                 fallbackGeminiKey = fallbackGeminiKey
             ),
@@ -455,11 +467,12 @@ class VoiceSessionController(
     fun previewVoice(voice: VoiceProfile) {
         if (_callState.value.isActive) endSession()
         val cfg = configRepository.config.value
-        val candidates = providerRouter.buildVoiceCandidates(cfg.savedProviders)
+        val candidates = providerRouter.buildVoiceAudioCandidates(cfg.savedProviders)
         if (candidates.isNotEmpty()) {
             previewPlayer.previewWithFailover(
                 voice = voice,
                 candidates = candidates,
+                router = providerRouter,
                 resolveApiKey = { profile ->
                     configRepository.getSavedProviderApiKey(profile.id).ifBlank {
                         if (profile.apiMode == ApiMode.DIRECT) configRepository.getDirectApiKey(profile.directProvider)

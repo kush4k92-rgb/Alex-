@@ -129,6 +129,91 @@ class ProviderRouter(
         return enabled.sortedWith(comparator)
     }
 
+    /**
+     * Dedicated Fast Planner selector for multi-step phone & app automation.
+     * Picks the fastest healthy text/multimodal model (e.g., gemini-2.5-flash-lite,
+     * gemini-2.5-flash, Groq fast models) and strictly excludes WebSocket-only live
+     * audio models and slow reasoning models (o1/o3/r1/thinking).
+     */
+    fun buildFastPlannerCandidates(providers: List<SavedProviderProfile>): List<SavedProviderProfile> {
+        val enabled = providers.filter { it.isEnabled && isFastPlannerUsable(it) }
+        return enabled.sortedWith(
+            compareBy<SavedProviderProfile>(
+                { if (isInCooldown(it.id)) 1 else 0 },
+                { fastPlannerTier(it) },
+                { if (it.isPinned) 0 else 1 },
+                { it.priorityRank ?: Int.MAX_VALUE },
+                { it.createdAtMs }
+            )
+        )
+    }
+
+    fun selectFastPlannerProvider(providers: List<SavedProviderProfile>): SavedProviderProfile? =
+        buildFastPlannerCandidates(providers).firstOrNull()
+
+    /**
+     * Hybrid Audio Routing selector for STT, AI TTS, and Voice Studio previews.
+     * When the active provider is a text-only Custom API (e.g., OpenRouter, DeepSeek, Ollama),
+     * returns the highest-priority saved voice-capable provider (Gemini Audio, OpenAI /audio/speech,
+     * Groq Whisper, or custom voiceEndpointOverride). Zero system TTS fallback.
+     */
+    fun buildVoiceAudioCandidates(providers: List<SavedProviderProfile>): List<SavedProviderProfile> {
+        val enabled = providers.filter { it.isEnabled && isVoiceAudioCapable(it) }
+        return enabled.sortedWith(
+            compareBy<SavedProviderProfile>(
+                { if (isInCooldown(it.id)) 1 else 0 },
+                { if (it.isPinned) 0 else 1 },
+                { if (it.isLiveVoiceCapable) 0 else 1 },
+                { it.priorityRank ?: Int.MAX_VALUE },
+                { it.createdAtMs }
+            )
+        )
+    }
+
+    fun selectVoiceAudioProvider(providers: List<SavedProviderProfile>): SavedProviderProfile? =
+        buildVoiceAudioCandidates(providers).firstOrNull()
+
+    private fun isFastPlannerUsable(profile: SavedProviderProfile): Boolean {
+        if (!isChatUsable(profile)) return false
+        val model = (if (profile.apiMode == ApiMode.DIRECT) profile.resolveChatModel() else profile.modelId)
+            .lowercase()
+        if (profile.apiMode == ApiMode.DIRECT && AppConfig.isVoiceOnlyModel(profile.directProvider, model)) {
+            return false
+        }
+        return !model.contains("realtime") && !model.contains("native-audio") && !model.contains("tts")
+    }
+
+    private fun fastPlannerTier(profile: SavedProviderProfile): Int {
+        val model = (if (profile.apiMode == ApiMode.DIRECT) profile.resolveChatModel() else profile.modelId)
+            .lowercase()
+        val url = profile.baseUrl.lowercase()
+        // Exclude slow deep-reasoning models from fast UI automation loops
+        val isSlowReasoning = Regex("""\b(o1|o3|o4-mini|deepseek-r1|r1|thinking|reasoner)\b""").containsMatchIn(model)
+        if (isSlowReasoning) return 4
+        return when {
+            model.contains("flash-lite") || model.contains("flash-8b") -> 0
+            url.contains("groq.com") || model.contains("llama-3.3-70b") || model.contains("llama-3.1-8b") -> 0
+            model.contains("gemini-2.5-flash") || model.contains("gemini-2.0-flash") || model.contains("gpt-4o-mini") || model.contains("gpt-4.1-mini") -> 1
+            model.contains("flash") || model.contains("mini") || model.contains("haiku") -> 2
+            else -> 3
+        }
+    }
+
+    private fun isVoiceAudioCapable(profile: SavedProviderProfile): Boolean = when (profile.apiMode) {
+        ApiMode.DIRECT -> profile.hasApiKey && profile.directProvider.supportsLiveVoice
+        ApiMode.CUSTOM -> {
+            val lowerUrl = profile.baseUrl.lowercase()
+            val hasEndpointKey = profile.hasApiKey || CustomApiProtocol.isLocalEndpoint(profile.baseUrl)
+            hasEndpointKey && (
+                profile.voiceEndpointOverride.isNotBlank() ||
+                    profile.isLiveVoiceCapable ||
+                    lowerUrl.contains("api.openai.com") ||
+                    lowerUrl.contains("groq.com") ||
+                    lowerUrl.contains("generativelanguage.googleapis.com")
+                )
+        }
+    }
+
     private fun isChatUsable(profile: SavedProviderProfile): Boolean = when (profile.apiMode) {
         ApiMode.DIRECT -> profile.hasApiKey
         ApiMode.CUSTOM -> profile.baseUrl.isNotBlank() && profile.modelId.isNotBlank() &&

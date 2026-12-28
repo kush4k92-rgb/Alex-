@@ -38,18 +38,16 @@ object OfflineCommandRouter {
         context: Context,
         rawUtterance: String,
         executionMode: ExecutionMode = ExecutionMode.FAST,
-        allowExecution: Boolean = true
+        allowExecution: Boolean = true,
+        deduplicator: CommandDeduplicator? = null
     ): OfflineRouteResult? {
-        if (!IntentGuard.isSafeToExecuteShortcut(rawUtterance)) return null
-        val lower = rawUtterance.trim().lowercase(Locale.ROOT)
-            .replace(Regex("""[.!,;]+"""), " ")
-            .replace(Regex("""\s+"""), " ")
-            .trim()
+        if (IntentGuard.route(rawUtterance) != IntentRoute.SINGLE_STEP_LOCAL) return null
+        val lower = SpeechNormalizer.normalizeForIntent(rawUtterance)
         if (lower.isEmpty()) return null
 
         // Multi-step compound commands ("open youtube and search...") go to planner/AI
-        if (PhoneControlEngine.parseOpenAndAct(rawUtterance) != null) return null
-        if (lower.contains(" and ") || lower.contains(" aur ") || lower.contains(" phir ")) return null
+        if (PhoneControlEngine.parseOpenAndAct(lower) != null) return null
+        if (lower.contains(" and ") || lower.contains(" aur ") || lower.contains(" phir ") || lower.contains(" karke ")) return null
 
         // 1. Back / Home / Recents / Previous App ("Wapas aao")
         if (matchesPreviousApp(lower)) {
@@ -140,6 +138,11 @@ object OfflineCommandRouter {
                 )
             }
             if (!allowExecution) return OfflineRouteResult(true, "Open $appQuery", "open_app", targetAppQuery = appQuery)
+            if (deduplicator != null &&
+                deduplicator.evaluateAndAcquire(CommandDeduplicator.ACTION_OPEN_APP, appQuery) == DedupeDecision.SKIP_DUPLICATE
+            ) {
+                return OfflineRouteResult(true, "Already opened $appQuery.", "open_app", targetAppQuery = appQuery)
+            }
             val current = VesperAccessibilityService.currentPackageName.value
             recordPreviousApp(current)
             val res = PhoneControlTools.openApp(context, appQuery)
@@ -289,15 +292,19 @@ object OfflineCommandRouter {
     internal fun parseOpenAppQuery(lower: String): String? {
         val prefixes = listOf(
             Regex("""^(?:please\s+)?(?:open|launch|start)\s+(.+)$"""),
-            Regex("""^(.+?)\s+(?:open\s+karo|kholo|khol\s+do|chalu\s+karo|launch\s+karo|खोलो|खोल\s+दो)$""")
+            Regex("""^(.+?)\s+(?:open(?:\s+karo)?|kholo|khol\s+do|chalu\s+karo|launch\s+karo|खोलो|खोल\s+दो)$""")
         )
         for (regex in prefixes) {
             val match = regex.matchEntire(lower) ?: continue
             val candidate = match.groupValues[1]
-                .replace(Regex("""\b(the|app|application|mera|meri|zara|please|pls|ऐप)\b"""), "")
+                .replace(Regex("""\b(the|app|application|mera|meri|zara|please|pls|ऐप|karo)\b"""), "")
                 .replace(Regex("""\s+"""), " ")
                 .trim()
-            if (candidate.length in 2..28 && !candidate.contains("message") && !candidate.contains("camera video")) {
+            if (candidate.length in 2..28 &&
+                !candidate.contains("message") &&
+                !candidate.contains("camera video") &&
+                candidate !in setOf("torch", "flashlight", "flash", "wifi", "wi-fi", "hotspot", "bluetooth", "dnd", "volume", "brightness", "alarm", "timer")
+            ) {
                 return candidate
             }
         }

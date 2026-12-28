@@ -101,7 +101,7 @@ class VoicePreviewPlayer {
         }
 
         val ordered = if (router != null) {
-            router.buildVoiceCandidates(candidates)
+            router.buildVoiceAudioCandidates(candidates)
         } else {
             candidates.filter { it.isEnabled }
         }
@@ -109,7 +109,7 @@ class VoicePreviewPlayer {
         if (ordered.isEmpty()) {
             _state.value = PreviewState.Error(
                 voice.id,
-                "Add a voice-capable Gemini, OpenAI, or Custom /audio/speech provider first."
+                "No voice-capable provider saved. Add a Gemini, OpenAI, or Custom /audio/speech key in AI Provider."
             )
             return
         }

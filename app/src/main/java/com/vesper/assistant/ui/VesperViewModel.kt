@@ -1013,17 +1013,21 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                             _cooldownSecondsByProvider.value = providerRouter.activeCooldownsSnapshot()
                         }
                     },
-                    onToolCall = { req ->
-                        val res = phoneControlOrchestrator.executeToolCall(
-                            request = req,
-                            router = providerRouter,
-                            candidates = activeCandidates,
-                            resolveApiKey = ::resolveProviderApiKey,
-                            onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) },
-                            onMediaPlaybackStarted = { voiceController.setMediaEchoGuardActive(true) }
-                        )
-                        _showPermissionsShortcut.value = res.needsPermissionsShortcut
-                        res
+                    onToolCall = if (IntentGuard.mightRequireTools(lastUserText)) {
+                        { req ->
+                            val res = phoneControlOrchestrator.executeToolCall(
+                                request = req,
+                                router = providerRouter,
+                                candidates = activeCandidates,
+                                resolveApiKey = ::resolveProviderApiKey,
+                                onAutomationPauseChanged = { paused -> voiceController.setAutomationPaused(paused) },
+                                onMediaPlaybackStarted = { voiceController.setMediaEchoGuardActive(true) }
+                            )
+                            _showPermissionsShortcut.value = res.needsPermissionsShortcut
+                            res
+                        }
+                    } else {
+                        null
                     }
                 ).collect { delta ->
                     buffer.append(delta)

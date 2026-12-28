@@ -60,6 +60,7 @@ class GeminiLiveEngine(
     @Volatile private var speechSpeed: Float = 1.0f
     private val bargeInFrames = AtomicInteger(0)
     private val reconnectAttempts = AtomicInteger(0)
+    private val repliedToolCallIds = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
     override fun start(config: VoiceEngineConfig, callbacks: VoiceEngineCallbacks) {
         stop()
@@ -327,30 +328,52 @@ class GeminiLiveEngine(
             if (name.isEmpty()) continue
             val request = ToolCallRequest(callId = callId, name = name, argumentsJson = argsJson)
             if (name == "automate_app_task") {
-                // Immediately ack multi-step automation so Gemini Live WebSocket never deadlocks
-                // or triggers 1007/1008 reconnect loops while UI steps execute in the Service scope.
-                sendToolResponse(
-                    callId = callId,
-                    name = name,
-                    resultText = """{"status":"started","note":"Automation running on screen. Briefly confirm to user."}"""
-                )
-                cb.onToolCall(request) { /* background result handled via voice overlay/toast */ }
+                // Strictly send ONE toolResponse for this toolCall.id to prevent Gemini Live 1007 errors.
+                val ackJson = buildInProgressToolPayloadJson()
+                sendToolResponseOnce(callId = callId, name = name, resultText = ackJson)
+                // When async automation finishes, inject a BRAND-NEW clientContent turn (never reusing callId).
+                cb.onToolCall(request) { finalRes ->
+                    val statusJson = com.vesper.assistant.core.phone_control.PhoneControlOrchestrator
+                        .buildVerifiedToolPayloadJson(
+                            status = if (finalRes.success) "completed" else "failed",
+                            verified = finalRes.success,
+                            summary = finalRes.resultText,
+                            reason = if (!finalRes.success) finalRes.resultText else ""
+                        )
+                    injectSystemTaskResult(statusJson)
+                }
             } else {
-                val replied = AtomicBoolean(false)
                 cb.onToolCall(request) { res ->
-                    if (replied.compareAndSet(false, true)) {
-                        sendToolResponse(res.callId, res.name, res.resultText)
-                    }
+                    val statusJson = com.vesper.assistant.core.phone_control.PhoneControlOrchestrator
+                        .buildVerifiedToolPayloadJson(
+                            status = if (res.success) "completed" else "failed",
+                            verified = res.success,
+                            summary = res.resultText,
+                            reason = if (!res.success) res.resultText else ""
+                        )
+                    sendToolResponseOnce(res.callId, res.name, statusJson)
                 }
             }
         }
     }
 
-    private fun sendToolResponse(callId: String, name: String, resultText: String) {
+    private fun sendToolResponseOnce(callId: String, name: String, resultText: String) {
+        // Mathematical guarantee: NEVER send two toolResponse frames for the same toolCall.id
+        if (repliedToolCallIds.putIfAbsent(callId, true) != null) return
         val ws = webSocket ?: return
         val responsePayload = buildToolResponseJson(callId, name, resultText)
         try {
             ws.send(responsePayload.toString())
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun injectSystemTaskResult(verifiedJson: String) {
+        if (isStopped.get() || !isSetupComplete.get()) return
+        val ws = webSocket ?: return
+        val payload = buildSystemTaskResultJson(verifiedJson)
+        try {
+            ws.send(payload.toString())
         } catch (_: Exception) {
         }
     }
@@ -520,6 +543,7 @@ class GeminiLiveEngine(
         isAssistantSpeaking.set(false)
         isAutomationPaused.set(false)
         bargeInFrames.set(0)
+        repliedToolCallIds.clear()
         try { webSocket?.close(1000, "Session ended") } catch (_: Exception) {}
         webSocket = null
         audioPipeline?.release()
@@ -555,5 +579,24 @@ class GeminiLiveEngine(
                     )
                 )
             )
+
+        fun buildInProgressToolPayloadJson(): String = JSONObject().apply {
+            put("status", "in_progress")
+            put("verified", false)
+            put("instruction", "Briefly tell the user you are starting this task right now. Do NOT claim it is completed yet.")
+        }.toString()
+
+        fun buildSystemTaskResultJson(verifiedResultJson: String): JSONObject = JSONObject().apply {
+            put("clientContent", JSONObject().apply {
+                put("turns", JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", JSONArray().put(
+                            JSONObject().put("text", "[SYSTEM_TASK_RESULT] $verifiedResultJson")
+                        ))
+                ))
+                put("turnComplete", true)
+            })
+        }
     }
 }

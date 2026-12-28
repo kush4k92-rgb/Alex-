@@ -283,7 +283,8 @@ class AudioPipeline(
                         onMicChunk(ByteArray(0), 0f)
                     } else {
                         val rms = computeNormalizedRms(buffer, read)
-                        if (mediaEchoGuard.get() && audioManager?.isMusicActive == true && rms < MEDIA_ECHO_FLOOR_RMS) {
+                        val externalMediaActive = mediaEchoGuard.get() || audioManager?.isMusicActive == true
+                        if (shouldGateForExternalMedia(externalMediaActive, rms)) {
                             onMicChunk(ByteArray(0), 0f)
                         } else {
                             onMicChunk(buffer.copyOf(read), rms)
@@ -450,7 +451,10 @@ class AudioPipeline(
 
     companion object {
         private const val TAG = "AudioPipeline"
-        private const val MEDIA_ECHO_FLOOR_RMS = 0.085f
+        const val MEDIA_ECHO_FLOOR_RMS = 0.09f
+
+        fun shouldGateForExternalMedia(externalMediaActive: Boolean, rms: Float): Boolean =
+            externalMediaActive && rms < MEDIA_ECHO_FLOOR_RMS
 
         fun computeNormalizedRms(pcm16: ByteArray, length: Int): Float {
             val sampleCount = length / 2

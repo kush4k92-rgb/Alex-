@@ -127,7 +127,9 @@ object PhoneControlTools {
         matchAppCandidate(appQuery, indexInstalledApps(context))?.packageName
 
     fun matchAppCandidate(query: String, candidates: List<AppCandidate>): AppCandidate? {
-        val rawLower = query.trim().lowercase(Locale.ROOT)
+        val rawLower = SpeechNormalizer.normalizeAppAlias(query).ifEmpty {
+            query.trim().lowercase(Locale.ROOT)
+        }
         if (rawLower.isEmpty()) return null
 
         val cleaned = cleanAppQuery(rawLower)
@@ -264,12 +266,14 @@ object PhoneControlTools {
 
     /** Pure helper: ranks contacts by exact, prefix, substring, and phonetic similarity (top matches). */
     fun rankContacts(query: String, contacts: List<ContactCandidate>): List<ContactCandidate> {
-        val q = query.trim().lowercase(Locale.ROOT)
+        val q = SpeechNormalizer.canonicalizeContactQuery(query).ifEmpty {
+            query.trim().lowercase(Locale.ROOT)
+        }
         if (q.isEmpty()) return emptyList()
         val qPhonetic = normalizePhonetic(q)
 
         val scored = contacts.mapNotNull { candidate ->
-            val name = candidate.displayName.lowercase(Locale.ROOT)
+            val name = SpeechNormalizer.transliterateDevanagari(candidate.displayName).lowercase(Locale.ROOT)
             val namePhonetic = normalizePhonetic(name)
             val tokens = name.split(Regex("\\s+")).filter { it.isNotBlank() }
 
@@ -294,7 +298,8 @@ object PhoneControlTools {
 
     /** Simple phonetic normalizer handling common Hindi/English transliterations (ph/f, w/v, ee/i, oo/u, double letters). */
     fun normalizePhonetic(input: String): String {
-        val lower = input.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() || it == ' ' }.trim()
+        val latin = SpeechNormalizer.transliterateDevanagari(input)
+        val lower = latin.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() || it == ' ' }.trim()
         val replaced = lower
             .replace("ph", "f")
             .replace("bh", "b")

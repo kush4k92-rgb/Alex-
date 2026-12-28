@@ -673,5 +673,206 @@ class VesperCoreTest {
         assertFalse(com.vesper.assistant.core.license.LicenseManager.verifySignedKey("NOT-A-VALID-KEY"))
         assertTrue(com.vesper.assistant.core.license.LicenseManager.maskKey(validKey).contains("****"))
     }
+
+    @Test
+    fun speechNormalizerHandlesDevanagariAliasesVerbsAndContacts() {
+        val norm = com.vesper.assistant.core.phone_control.SpeechNormalizer
+        assertEquals("youtube", norm.normalizeAppAlias("you tube"))
+        assertEquals("youtube", norm.normalizeAppAlias("यूट्यूब"))
+        assertEquals("youtube", norm.normalizeAppAlias("yt"))
+        assertEquals("whatsapp", norm.normalizeAppAlias("व्हाट्सएप"))
+        assertEquals("play store", norm.normalizeAppAlias("प्ले स्टोर"))
+        assertEquals("instagram", norm.normalizeAppAlias("इंस्टा"))
+        assertEquals("settings", norm.normalizeAppAlias("सेटिंग्स"))
+        assertEquals("swiggy", norm.normalizeAppAlias("स्विगी"))
+        assertEquals("gallery", norm.normalizeAppAlias("गैलरी"))
+
+        assertEquals("vinay", norm.transliterateDevanagari("विनय"))
+        assertEquals("papa", norm.transliterateDevanagari("पापा"))
+        assertEquals("rahul", norm.transliterateDevanagari("राहुल"))
+
+        val intent = norm.normalizeForIntent("यूट्यूब खोलो")
+        assertTrue(intent.contains("youtube"))
+        assertTrue(intent.contains("open"))
+
+        val multi = norm.normalizeForIntent("व्हाट्सएप खोलकर विनय को hello भेजो")
+        assertTrue(multi.contains("whatsapp"))
+        assertTrue(multi.contains("open karke"))
+        assertTrue(multi.contains("vinay"))
+        assertTrue(multi.contains("message"))
+    }
+
+    @Test
+    fun intentGuardRouteSplitsSingleMultiScreenAndNonAction() {
+        val route = com.vesper.assistant.core.phone_control.IntentRoute::class
+        assertNotNull(route)
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.NON_ACTION,
+            IntentGuard.route("WhatsApp mat kholna")
+        )
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.NON_ACTION,
+            IntentGuard.route("kya tum YouTube chala sakte ho?")
+        )
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.NON_ACTION,
+            IntentGuard.route("maine kal Play Store khola tha")
+        )
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.NON_ACTION,
+            IntentGuard.route("band mat karo")
+        )
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.EMERGENCY_STOP,
+            IntentGuard.route("Ruk jao")
+        )
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.SINGLE_STEP_LOCAL,
+            IntentGuard.route("YouTube open karo")
+        )
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.SINGLE_STEP_LOCAL,
+            IntentGuard.route("Torch on karo")
+        )
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.SINGLE_STEP_LOCAL,
+            IntentGuard.route("Volume 50% karo")
+        )
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.SINGLE_STEP_LOCAL,
+            IntentGuard.route("Wapas aao")
+        )
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.MULTI_STEP_APP_TASK,
+            IntentGuard.route("YouTube open karo aur lo-fi song bajao")
+        )
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.MULTI_STEP_APP_TASK,
+            IntentGuard.route("WhatsApp open karke Vinay ko hello bhejo")
+        )
+        assertEquals(
+            com.vesper.assistant.core.phone_control.IntentRoute.SCREEN_QUERY,
+            IntentGuard.route("What is on my screen?")
+        )
+        assertFalse(IntentGuard.mightRequireTools("Explain quantum computing in simple terms."))
+        assertTrue(IntentGuard.mightRequireTools("YouTube open karo aur lo-fi song bajao"))
+    }
+
+    @Test
+    fun commandDeduplicatorBlocksExactDuplicatesAndUpgradesOpenAppToMultiStep() {
+        var nowMs = 1_000L
+        val dedupe = com.vesper.assistant.core.phone_control.CommandDeduplicator(
+            windowMs = 6_000L,
+            clockMs = { nowMs }
+        )
+
+        assertEquals(
+            com.vesper.assistant.core.phone_control.DedupeDecision.ALLOW,
+            dedupe.evaluateAndAcquire("open_app", "YouTube")
+        )
+        nowMs = 2_000L
+        assertEquals(
+            com.vesper.assistant.core.phone_control.DedupeDecision.SKIP_DUPLICATE,
+            dedupe.evaluateAndAcquire("open_app", "yt")
+        )
+        // CRITICAL upgrade rule: open_app("youtube") followed by automate_app_task("youtube", "play lo-fi song") MUST upgrade, never block
+        nowMs = 3_000L
+        assertEquals(
+            com.vesper.assistant.core.phone_control.DedupeDecision.UPGRADE_TO_MULTI_STEP,
+            dedupe.evaluateAndAcquire("automate_app_task", "youtube", "play lo-fi song")
+        )
+        // Duplicate of upgraded task within 6s skips
+        nowMs = 4_000L
+        assertEquals(
+            com.vesper.assistant.core.phone_control.DedupeDecision.SKIP_DUPLICATE,
+            dedupe.evaluateAndAcquire("automate_app_task", "youtube", "play lo-fi song")
+        )
+        // After 6s window expires, fresh execution is allowed again
+        nowMs = 10_000L
+        assertEquals(
+            com.vesper.assistant.core.phone_control.DedupeDecision.ALLOW,
+            dedupe.evaluateAndAcquire("open_app", "youtube")
+        )
+        assertTrue(
+            com.vesper.assistant.core.phone_control.CommandDeduplicator.isTargetAlreadyForeground(
+                "com.google.android.youtube",
+                "com.google.android.youtube"
+            )
+        )
+    }
+
+    @Test
+    fun providerRouterSelectsFastPlannerAndHybridVoiceAudioProvider() {
+        val router = ProviderRouter()
+        val reasoning = SavedProviderProfile(
+            id = "slow_r1",
+            apiMode = ApiMode.CUSTOM,
+            displayName = "DeepSeek R1",
+            baseUrl = "https://api.deepseek.com/v1",
+            modelId = "deepseek-r1",
+            hasApiKey = true,
+            priorityRank = 1
+        )
+        val fastLite = SavedProviderProfile(
+            id = "fast_gemini",
+            apiMode = ApiMode.DIRECT,
+            displayName = "Gemini",
+            directProvider = VoiceProvider.GOOGLE_GEMINI,
+            modelId = "gemini-2.5-flash-lite",
+            hasApiKey = true
+        )
+        val voiceOnly = SavedProviderProfile(
+            id = "live_audio",
+            apiMode = ApiMode.DIRECT,
+            displayName = "Gemini Live",
+            directProvider = VoiceProvider.GOOGLE_GEMINI,
+            modelId = "gemini-2.5-flash-native-audio-preview-12-2025",
+            hasApiKey = true
+        )
+        val textOnlyCustom = SavedProviderProfile(
+            id = "openrouter_text",
+            apiMode = ApiMode.CUSTOM,
+            displayName = "OpenRouter",
+            baseUrl = "https://openrouter.ai/api/v1",
+            modelId = "meta-llama/llama-3.3-70b-instruct",
+            hasApiKey = true,
+            priorityRank = 1
+        )
+
+        val pickedPlanner = router.selectFastPlannerProvider(listOf(reasoning, fastLite, voiceOnly))
+        assertEquals("fast_gemini", pickedPlanner?.id)
+
+        val pickedAudio = router.selectVoiceAudioProvider(listOf(textOnlyCustom, reasoning, fastLite))
+        assertEquals("fast_gemini", pickedAudio?.id)
+
+        assertNull(router.selectVoiceAudioProvider(listOf(textOnlyCustom, reasoning)))
+    }
+
+    @Test
+    fun truthfulnessContractAndEchoGuardWork() {
+        val prompt = com.vesper.assistant.core.personas.PersonaManager.buildSystemInstruction(
+            persona = com.vesper.assistant.core.personas.PersonaManager.defaultPersona,
+            voice = com.vesper.assistant.core.voices.VoiceRegistry.voices.first(),
+            isVoiceMode = true
+        )
+        assertTrue(prompt.contains("TRUTHFULNESS CONTRACT"))
+        assertTrue(prompt.contains("\"verified\": true"))
+
+        assertTrue(com.vesper.assistant.core.voice_engine.AudioPipeline.shouldGateForExternalMedia(true, 0.04f))
+        assertFalse(com.vesper.assistant.core.voice_engine.AudioPipeline.shouldGateForExternalMedia(true, 0.25f))
+        assertFalse(com.vesper.assistant.core.voice_engine.AudioPipeline.shouldGateForExternalMedia(false, 0.04f))
+
+        assertTrue(
+            com.vesper.assistant.core.voice_engine.VesperVoiceForegroundService.isExternalMediaUsage(
+                android.media.AudioAttributes.USAGE_MEDIA
+            )
+        )
+        assertFalse(
+            com.vesper.assistant.core.voice_engine.VesperVoiceForegroundService.isExternalMediaUsage(
+                android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION
+            )
+        )
+    }
 }
+
 

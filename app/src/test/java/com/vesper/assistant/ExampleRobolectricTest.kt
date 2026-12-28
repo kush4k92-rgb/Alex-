@@ -451,5 +451,25 @@ class ExampleRobolectricTest {
         assertEquals("Legal Counsel", reloaded.first().name)
         assertEquals(com.vesper.assistant.core.personas.PersonaTone.ANALYTICAL, reloaded.first().tone)
     }
+
+    @Test
+    fun `verified tool payloads and system task result frames are valid json`() {
+        val verifiedJson = com.vesper.assistant.core.phone_control.PhoneControlOrchestrator
+            .buildVerifiedToolPayloadJson("completed", true, "Opened YouTube.")
+        assertTrue(verifiedJson.contains("\"verified\":true"))
+        assertTrue(verifiedJson.contains("\"status\":\"completed\""))
+
+        val inProgress = com.vesper.assistant.core.voice_engine.GeminiLiveEngine.buildInProgressToolPayloadJson()
+        assertTrue(inProgress.contains("\"status\":\"in_progress\""))
+        assertTrue(inProgress.contains("\"verified\":false"))
+
+        val sysTurn = com.vesper.assistant.core.voice_engine.GeminiLiveEngine.buildSystemTaskResultJson(verifiedJson).toString()
+        assertTrue(sysTurn.contains("[SYSTEM_TASK_RESULT]"))
+        assertTrue(sysTurn.contains("clientContent"))
+
+        val openAiTurn = com.vesper.assistant.core.voice_engine.OpenAiRealtimeEngine.buildSystemTaskResultItemJson(verifiedJson).toString()
+        assertTrue(openAiTurn.contains("[SYSTEM_TASK_RESULT]"))
+        assertTrue(openAiTurn.contains("conversation.item.create"))
+    }
 }
 

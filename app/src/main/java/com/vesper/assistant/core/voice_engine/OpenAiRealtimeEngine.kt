@@ -58,6 +58,7 @@ class OpenAiRealtimeEngine(
     @Volatile private var outputVolume: Float = 1.0f
     @Volatile private var speechSpeed: Float = 1.0f
     private val reconnectAttempts = AtomicInteger(0)
+    private val repliedCallIds = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
     override fun start(config: VoiceEngineConfig, callbacks: VoiceEngineCallbacks) {
         stop()
@@ -178,7 +179,7 @@ class OpenAiRealtimeEngine(
             put("type", "server_vad")
             put("threshold", 0.5)
             put("prefix_padding_ms", 280)
-            put("silence_duration_ms", 900)
+            put("silence_duration_ms", 800)
             put("interrupt_response", true)
             put("create_response", true)
         }
@@ -255,17 +256,28 @@ class OpenAiRealtimeEngine(
                 if (name.isNotEmpty()) {
                     val request = ToolCallRequest(callId = callId, name = name, argumentsJson = argsJson)
                     if (name == "automate_app_task") {
-                        sendFunctionCallOutput(
-                            callId = callId,
-                            output = """{"status":"started","note":"Automation running on screen. Briefly confirm to user."}"""
-                        )
-                        callbacks?.onToolCall(request) { /* background execution handled by orchestrator */ }
+                        val ackJson = GeminiLiveEngine.buildInProgressToolPayloadJson()
+                        sendFunctionCallOutputOnce(callId = callId, output = ackJson)
+                        callbacks?.onToolCall(request) { finalRes ->
+                            val statusJson = com.vesper.assistant.core.phone_control.PhoneControlOrchestrator
+                                .buildVerifiedToolPayloadJson(
+                                    status = if (finalRes.success) "completed" else "failed",
+                                    verified = finalRes.success,
+                                    summary = finalRes.resultText,
+                                    reason = if (!finalRes.success) finalRes.resultText else ""
+                                )
+                            injectSystemTaskResult(statusJson)
+                        }
                     } else {
-                        val replied = AtomicBoolean(false)
                         callbacks?.onToolCall(request) { res ->
-                            if (replied.compareAndSet(false, true)) {
-                                sendFunctionCallOutput(res.callId, res.resultText)
-                            }
+                            val statusJson = com.vesper.assistant.core.phone_control.PhoneControlOrchestrator
+                                .buildVerifiedToolPayloadJson(
+                                    status = if (res.success) "completed" else "failed",
+                                    verified = res.success,
+                                    summary = res.resultText,
+                                    reason = if (!res.success) res.resultText else ""
+                                )
+                            sendFunctionCallOutputOnce(res.callId, statusJson)
                         }
                     }
                 }
@@ -286,13 +298,31 @@ class OpenAiRealtimeEngine(
         }
     }
 
-    private fun sendFunctionCallOutput(callId: String, output: String) {
+    private fun sendFunctionCallOutputOnce(callId: String, output: String) {
+        if (repliedCallIds.putIfAbsent(callId, true) != null) return
         val activeWs = webSocket ?: return
         val outputEvent = buildFunctionCallOutputJson(callId, output)
         val nextResp = JSONObject().put("type", "response.create")
         try {
             activeWs.send(outputEvent.toString())
             activeWs.send(nextResp.toString())
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun injectSystemTaskResult(verifiedResultJson: String) {
+        if (isStopped.get() || !isSessionReady.get()) return
+        val activeWs = webSocket ?: return
+        val itemEvent = buildSystemTaskResultItemJson(verifiedResultJson)
+        val responseEvent = JSONObject().apply {
+            put("type", "response.create")
+            put("response", JSONObject().apply {
+                put("modalities", JSONArray().put("audio").put("text"))
+            })
+        }
+        try {
+            activeWs.send(itemEvent.toString())
+            activeWs.send(responseEvent.toString())
         } catch (_: Exception) {
         }
     }
@@ -432,6 +462,7 @@ class OpenAiRealtimeEngine(
         isSessionReady.set(false)
         isAssistantSpeaking.set(false)
         isAutomationPaused.set(false)
+        repliedCallIds.clear()
         try { webSocket?.close(1000, "Session ended") } catch (_: Exception) {}
         webSocket = null
         audioPipeline?.release()
@@ -458,6 +489,20 @@ class OpenAiRealtimeEngine(
                     put("type", "function_call_output")
                     put("call_id", callId)
                     put("output", output)
+                })
+            }
+
+        fun buildSystemTaskResultItemJson(verifiedResultJson: String): JSONObject =
+            JSONObject().apply {
+                put("type", "conversation.item.create")
+                put("item", JSONObject().apply {
+                    put("type", "message")
+                    put("role", "user")
+                    put("content", JSONArray().put(
+                        JSONObject()
+                            .put("type", "input_text")
+                            .put("text", "[SYSTEM_TASK_RESULT] $verifiedResultJson")
+                    ))
                 })
             }
     }

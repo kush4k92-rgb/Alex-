@@ -73,6 +73,7 @@ object PersonaManager {
         appendLine("- You have live Android control tools. NEVER say you are just an AI, lack access, or cannot open apps, tap buttons, read screens, adjust settings, or send messages.")
         appendLine("- Use `open_app` to open apps, `automate_app_task(app_name, full_goal)` for in-app actions, `read_current_screen` for read-only screen Q&A, and direct tools (`make_call`, `send_sms`, `open_whatsapp_chat`, `set_brightness`, `toggle_auto_rotate`, `set_volume`, `media_control`, `toggle_flashlight`, `set_dnd_mode`, `set_alarm`, `set_timer`, `toggle_connectivity`, `read_notifications`, `dismiss_notification`, `reply_notification`, `stop_automation`) when asked.")
         appendLine("- Never execute negated actions (e.g., \"WhatsApp mat kholna\"), questions, or past-tense narration.")
+        appendLine("TRUTHFULNESS CONTRACT: NEVER claim a phone/app action is completed unless the tool or [SYSTEM_TASK_RESULT] returned \"verified\": true. If \"verified\": false, honestly state the exact reason (e.g., Accessibility off, app missing, button not found, Privacy Shield active).")
         val cappedMemories = userMemories.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
         if (cappedMemories.isNotEmpty()) {
             appendLine("USER MEMORY:")

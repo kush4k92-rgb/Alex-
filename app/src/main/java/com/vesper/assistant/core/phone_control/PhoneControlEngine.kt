@@ -722,6 +722,7 @@ class PhoneControlEngine(
             systemInstruction = systemPrompt,
             history = listOf(ChatMessage(role = ChatRole.USER, text = userPrompt)),
             attachment = attachment,
+            overrideTimeoutSeconds = 8,
             onToolCall = null
         ).collect { chunk -> buffer.append(chunk) }
         return buffer.toString()
@@ -776,17 +777,7 @@ class PhoneControlEngine(
         fun filterPlannerCandidates(
             router: ProviderRouter,
             providers: List<SavedProviderProfile>
-        ): List<SavedProviderProfile> {
-            return router.buildChatCandidates(providers).filter { profile ->
-                if (profile.apiMode == ApiMode.DIRECT) {
-                    val chatModel = profile.resolveChatModel()
-                    chatModel.isNotBlank() && !AppConfig.isVoiceOnlyModel(profile.directProvider, chatModel)
-                } else {
-                    !profile.modelId.lowercase(Locale.ROOT).contains("realtime") &&
-                        !profile.modelId.lowercase(Locale.ROOT).contains("native-audio")
-                }
-            }
-        }
+        ): List<SavedProviderProfile> = router.buildFastPlannerCandidates(providers)
 
         fun parseOpenAndAct(raw: String): Pair<String, String>? {
             val match = Regex(

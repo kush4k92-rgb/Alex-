@@ -48,15 +48,12 @@ class ChatEngine {
 
     private val activeCall = AtomicReference<Call?>(null)
 
-    private fun clientForTimeout(timeoutSeconds: Int): OkHttpClient {
-        val clamped = timeoutSeconds.coerceIn(
-            AppConfig.MIN_CUSTOM_TIMEOUT_SEC,
-            AppConfig.MAX_CUSTOM_TIMEOUT_SEC
-        )
+    private fun clientForTimeout(timeoutSeconds: Int, connectTimeoutSeconds: Long = 5L): OkHttpClient {
+        val clamped = timeoutSeconds.coerceIn(5, AppConfig.MAX_CUSTOM_TIMEOUT_SEC)
         return baseClient.newBuilder()
-            .connectTimeout(6L, TimeUnit.SECONDS)
+            .connectTimeout(connectTimeoutSeconds.coerceIn(3L, 10L), TimeUnit.SECONDS)
             .readTimeout(clamped.toLong(), TimeUnit.SECONDS)
-            .writeTimeout(minOf(clamped, 20).toLong(), TimeUnit.SECONDS)
+            .writeTimeout(minOf(clamped, 15).toLong(), TimeUnit.SECONDS)
             .build()
     }
 
@@ -81,6 +78,7 @@ class ChatEngine {
         history: List<ChatMessage>,
         attachment: ChatAttachment?,
         allowInternalRetry: Boolean = true,
+        overrideTimeoutSeconds: Int? = null,
         onToolCall: (suspend (ToolCallRequest) -> ToolCallResult)? = null
     ): Flow<String> = flow {
         val trimmedKey = apiKey.trim()
@@ -122,7 +120,8 @@ class ChatEngine {
             emptyList()
         }
 
-        val client = clientForTimeout(20)
+        val effectiveTimeout = overrideTimeoutSeconds ?: 20
+        val client = clientForTimeout(effectiveTimeout)
         var lastError: Exception? = null
         var emittedAnything = false
 
@@ -241,6 +240,7 @@ class ChatEngine {
         history: List<ChatMessage>,
         attachment: ChatAttachment? = null,
         allowInternalRetry: Boolean = true,
+        overrideTimeoutSeconds: Int? = null,
         onToolCall: (suspend (ToolCallRequest) -> ToolCallResult)? = null
     ): Flow<String> = flow {
         val cleanBase = CustomApiProtocol.normalizeBaseUrl(baseUrl)
@@ -253,10 +253,8 @@ class ChatEngine {
         }
 
         val resolvedProtocol = CustomApiProtocol.resolve(protocol, cleanBase)
-        val clampedTimeout = timeoutSeconds.coerceIn(
-            AppConfig.MIN_CUSTOM_TIMEOUT_SEC,
-            AppConfig.MAX_CUSTOM_TIMEOUT_SEC
-        )
+        val clampedTimeout = overrideTimeoutSeconds?.coerceIn(5, AppConfig.MAX_CUSTOM_TIMEOUT_SEC)
+            ?: timeoutSeconds.coerceIn(AppConfig.MIN_CUSTOM_TIMEOUT_SEC, AppConfig.MAX_CUSTOM_TIMEOUT_SEC)
         val client = clientForTimeout(clampedTimeout)
         val request = buildProtocolRequest(
             protocol = resolvedProtocol,
@@ -353,6 +351,7 @@ class ChatEngine {
         history: List<ChatMessage>,
         attachment: ChatAttachment? = null,
         onProviderSwitched: (profile: SavedProviderProfile, isFailover: Boolean) -> Unit = { _, _ -> },
+        overrideTimeoutSeconds: Int? = null,
         onToolCall: (suspend (ToolCallRequest) -> ToolCallResult)? = null
     ): Flow<String> = flow {
         if (candidates.isEmpty()) {
@@ -385,6 +384,7 @@ class ChatEngine {
                         history = history,
                         attachment = attachment,
                         allowInternalRetry = !hasMultiple,
+                        overrideTimeoutSeconds = overrideTimeoutSeconds,
                         onToolCall = onToolCall
                     )
                 } else {
@@ -399,6 +399,7 @@ class ChatEngine {
                         history = history,
                         attachment = attachment,
                         allowInternalRetry = !hasMultiple,
+                        overrideTimeoutSeconds = overrideTimeoutSeconds,
                         onToolCall = onToolCall
                     )
                 }

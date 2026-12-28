@@ -37,6 +37,7 @@ class PhoneControlOrchestrator private constructor(
     private val orchestratorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val engine = PhoneControlEngine(appContext, chatEngine)
     private val executionMutex = Mutex()
+    private val deduplicator = CommandDeduplicator()
     private val traceLock = Any()
     private val traceBuffer = ArrayDeque<DiagnosticTraceEntry>()
 
@@ -121,33 +122,42 @@ class PhoneControlOrchestrator private constructor(
         }
 
         // Guard against negations, questions, past-tense, and single-word fragments
-        if (!IntentGuard.isSafeToExecuteShortcut(raw)) {
+        val intentRoute = IntentGuard.route(raw)
+        if (intentRoute == IntentRoute.NON_ACTION) {
             return PhoneControlOutcome(false, "")
         }
 
         val executionMode = com.vesper.assistant.core.config.ConfigRepository(appContext).config.value.executionMode
 
-        // Ultra-fast (<200ms) deterministic Offline Local Command Router
-        OfflineCommandRouter.tryRoute(appContext, raw, executionMode)?.let { routed ->
-            if (routed.needsForegroundInBg) {
-                val launchIntent = android.content.Intent(appContext, com.vesper.assistant.MainActivity::class.java)
-                VesperControlOverlayService.postBgForegroundHandoffNotification(
-                    context = appContext,
-                    title = "Needs Foreground",
-                    detail = "${routed.summary} Tap Run & Return to execute.",
-                    runIntent = launchIntent
-                )
-                recordTrace(0, "bg_handoff", routed.summary, true)
-                return PhoneControlOutcome(true, "${routed.summary} Tap the notification to run & return.")
+        // Ultra-fast (<300ms) deterministic Offline Local Command Router ONLY for SINGLE_STEP_LOCAL
+        if (intentRoute == IntentRoute.SINGLE_STEP_LOCAL) {
+            OfflineCommandRouter.tryRoute(appContext, raw, executionMode, deduplicator = deduplicator)?.let { routed ->
+                if (routed.needsForegroundInBg) {
+                    val launchIntent = android.content.Intent(appContext, com.vesper.assistant.MainActivity::class.java)
+                    VesperControlOverlayService.postBgForegroundHandoffNotification(
+                        context = appContext,
+                        title = "Needs Foreground",
+                        detail = "${routed.summary} Tap Run & Return to execute.",
+                        runIntent = launchIntent
+                    )
+                    recordTrace(0, "bg_handoff", routed.summary, true)
+                    return PhoneControlOutcome(true, "${routed.summary} Tap the notification to run & return.")
+                }
+                if (routed.actionName != "open_app") {
+                    deduplicator.recordExecution(routed.actionName, routed.targetAppQuery.orEmpty(), raw)
+                }
+                recordTrace(0, "offline:${routed.actionName}", routed.summary, true)
+                if (routed.actionName == "media_control") onMediaPlaybackStarted()
+                return PhoneControlOutcome(true, routed.summary)
             }
-            recordTrace(0, "offline:${routed.actionName}", routed.summary, true)
-            if (routed.actionName == "media_control") onMediaPlaybackStarted()
-            return PhoneControlOutcome(true, routed.summary)
         }
 
-        val lower = raw.lowercase(Locale.ROOT)
+        val lower = SpeechNormalizer.normalizeForIntent(raw).ifEmpty { raw.lowercase(Locale.ROOT) }
         // Fast connectivity toggles
         PhoneControlEngine.parseConnectivityCommand(lower)?.let { cmd ->
+            if (deduplicator.evaluateAndAcquire("toggle_connectivity", cmd.target.name, cmd.turnOn?.toString().orEmpty()) == DedupeDecision.SKIP_DUPLICATE) {
+                return PhoneControlOutcome(true, "Already updated ${cmd.target.name.lowercase(Locale.ROOT).replace('_', ' ')}.")
+            }
             return runWithSingleFlight("connectivity:${cmd.target}") {
                 val res = PhoneControlTools.toggleConnectivity(appContext, cmd.target, cmd.turnOn)
                 recordTrace(0, "connectivity", res.message, res.success)
@@ -237,6 +247,11 @@ class PhoneControlOrchestrator private constructor(
         return when (name) {
             "open_app" -> {
                 val appName = args.optString("app_name").trim()
+                val decision = deduplicator.evaluateAndAcquire(CommandDeduplicator.ACTION_OPEN_APP, appName)
+                if (decision == DedupeDecision.SKIP_DUPLICATE) {
+                    recordTrace(0, "dedupe:open_app", "Skipped duplicate open_app($appName)", true)
+                    return ToolCallResult(request.callId, request.name, true, "$appName is already opened.")
+                }
                 val res = PhoneControlTools.openApp(appContext, appName)
                 recordTrace(0, "tool:open_app", "$appName -> ${res.message}", res.success)
                 ToolCallResult(request.callId, request.name, res.success, res.message, res.missingPermission != null)
@@ -253,6 +268,10 @@ class PhoneControlOrchestrator private constructor(
                 if (goal.isEmpty()) {
                     return ToolCallResult(request.callId, request.name, false, "Missing full_goal for app automation.")
                 }
+                val decision = deduplicator.evaluateAndAcquire(CommandDeduplicator.ACTION_MULTI_STEP, appName, goal)
+                if (decision == DedupeDecision.SKIP_DUPLICATE) {
+                    return ToolCallResult(request.callId, request.name, true, "Task in $appName was just completed.")
+                }
                 val mode = com.vesper.assistant.core.config.ConfigRepository(appContext).config.value.executionMode
                 if (mode == com.vesper.assistant.core.config.ExecutionMode.BG) {
                     val launchIntent = android.content.Intent(appContext, com.vesper.assistant.MainActivity::class.java)
@@ -265,19 +284,36 @@ class PhoneControlOrchestrator private constructor(
                     return ToolCallResult(
                         request.callId,
                         request.name,
-                        true,
+                        false,
                         "BG mode active: this action needs foreground UI in $appName. Posted a Run & Return notification."
                     )
                 }
+                val effectiveGoal = if (decision == DedupeDecision.UPGRADE_TO_MULTI_STEP) {
+                    val resolvedPkg = PhoneControlTools.resolveAppPackage(appContext, appName)
+                    val currentPkg = VesperAccessibilityService.currentPackageName.value
+                    if (CommandDeduplicator.isTargetAlreadyForeground(currentPkg, resolvedPkg)) {
+                        recordTrace(0, "dedupe:upgrade", "Upgraded open_app -> automate_app_task($appName) without relaunch", true)
+                        "Already in foreground of $appName. Do NOT relaunch the app. Execute directly: $goal"
+                    } else {
+                        goal
+                    }
+                } else {
+                    goal
+                }
                 val outcome = runMultiStepInOrchestrator(
                     appName = appName,
-                    goal = goal,
+                    goal = effectiveGoal,
                     router = router,
                     candidates = candidates,
                     resolveApiKey = resolveApiKey,
                     onAutomationPauseChanged = onAutomationPauseChanged
                 )
-                ToolCallResult(request.callId, request.name, true, outcome.responseText, outcome.needsPermissionsShortcut)
+                val verified = outcome.handled && !outcome.needsPermissionsShortcut &&
+                    !outcome.responseText.contains("failed", ignoreCase = true) &&
+                    !outcome.responseText.contains("couldn't", ignoreCase = true) &&
+                    !outcome.responseText.contains("unable", ignoreCase = true) &&
+                    !outcome.responseText.contains("locked", ignoreCase = true)
+                ToolCallResult(request.callId, request.name, verified, outcome.responseText, outcome.needsPermissionsShortcut)
             }
             "make_call" -> {
                 val query = args.optString("contact_or_number").trim()
@@ -705,6 +741,22 @@ class PhoneControlOrchestrator private constructor(
                 instance ?: PhoneControlOrchestrator(context.applicationContext).also { instance = it }
             }
         }
+
+        /**
+         * Builds the strict truthful JSON payload returned to live voice / chat AI models.
+         * Never sets verified=true unless the underlying action actually succeeded.
+         */
+        fun buildVerifiedToolPayloadJson(
+            status: String,
+            verified: Boolean,
+            summary: String,
+            reason: String = ""
+        ): String = JSONObject().apply {
+            put("status", status)
+            put("verified", verified)
+            put("summary", summary)
+            if (reason.isNotBlank()) put("reason", reason)
+        }.toString()
 
         /**
          * Pure deterministic resolver for multi-turn contact disambiguation (60s TTL).
